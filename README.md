@@ -105,7 +105,7 @@ cargo build --release
 # Teach every installed AI tool how to use anycontext
 anycontext bootstrap
 
-# Discover all resources and link to every detected tool
+# Adopt discovered skills and agents into the shared store and repair tracked links
 anycontext sync --adopt
 
 # Launch the interactive TUI
@@ -154,8 +154,8 @@ anycontext commands --format json             # Full command tree, machine-reada
 # Status & sync
 anycontext status                             # Show managed and unmanaged resources
 anycontext status --fast                      # Skip broad filesystem scan
-anycontext sync                               # Discover, adopt, link, and verify
-anycontext sync --adopt                       # Auto-adopt all discovered resources
+anycontext sync                               # Discover resources, repair tracked links, and verify
+anycontext sync --adopt                       # Also start tracking unmanaged resources
 
 # Resource management
 anycontext manage add <source>                # Add resource (path, git URL, owner/repo)
@@ -343,7 +343,7 @@ profiles:
 - **Tool directories.** Known paths for each detected tool (e.g. `~/.claude/skills/`, `~/.gemini/agents/`).
 - **Broad filesystem walk.** Walks from `$HOME` up to 6 levels deep, looking for `SKILL.md`, agent markdown files, `AGENTS.md`, `CLAUDE.md`, and `llms.txt`. It does not enter git repositories: a repo's skills and agents are project scoped, so moving one between scopes is explicit: `manage add <path>` promotes it to the global store, and `manage transfer` copies a resource into another project. Skipped with `--fast`.
 
-Discovered resources appear as "unmanaged" in `anycontext status`. Use `sync --adopt` or `manage add <name>` to adopt them into the shared store.
+Discovered resources appear as "unmanaged" in `anycontext status`. Run `anycontext sync --adopt` to track them. Anycontext copies skills and agents into the shared store and tracks other discovered resources in place. To link a skill or agent to another tool, use `anycontext manage link`.
 
 ### Linking
 
