@@ -184,3 +184,32 @@ fn recovers_latest_decision_through_tool_noise_and_can_replay_prior_snapshot() {
     assert!(pinned.contains("Creating README.md"));
     assert!(!pinned.contains("8123"));
 }
+
+#[test]
+fn mismatched_transcripts_never_reach_the_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    setup(home);
+    run(home, "anycontext session archive", true);
+    let snapshot = |slug: &str| {
+        fs::read_dir(home.join(".agents/sessions/archive/v2").join(slug))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    };
+    let claude = snapshot("claude-code");
+    let key = claude.file_name().unwrap().to_str().unwrap();
+    fs::copy(
+        snapshot("codex").join("session.json.zst"),
+        claude.join("session.json.zst"),
+    )
+    .unwrap();
+    let pinned = format!("anycontext session resume gemini {key} --source claude --snapshot");
+    for command in [pinned.as_str(), "gemini resume happy"] {
+        assert!(run(home, command, false).contains("Snapshot identity mismatch"));
+    }
+    fs::remove_file(home.join(CASES[0].3)).unwrap();
+    assert!(run(home, "gemini resume happy", false).contains("Snapshot identity mismatch"));
+}

@@ -69,7 +69,7 @@ pub fn resolve(
     if snapshot {
         let slug =
             filter.ok_or_else(|| AppError::Other("Specify --source for a snapshot".into()))?;
-        return handoff(program, archive::load(slug, id)?);
+        return handoff(program, archive::load_pinned(slug, id)?);
     }
     if id.is_empty() || id.starts_with('-') {
         return Err(AppError::Other("Expected a session ID".into()));
@@ -122,7 +122,7 @@ pub fn resolve(
             Some(path) => archive::read_json(&path)?,
             None => tool.load_from_meta(&meta)?,
         };
-        return handoff(program, session);
+        return handoff(program, archive::checked_session(session, &meta)?);
     }
     let meta = saved
         .first()
@@ -131,11 +131,10 @@ pub fn resolve(
         return Err(ambiguous());
     }
     let path = archive::newest_revision(&saved).ok_or_else(ambiguous)?;
-    let session = archive::read_json(path)?;
-    if session.id != id || session.tool_slug != meta.tool_slug {
-        return Err(AppError::Other("Snapshot identity mismatch".into()));
-    }
-    handoff(program, session)
+    handoff(
+        program,
+        archive::checked_session(archive::read_json(path)?, meta)?,
+    )
 }
 
 fn handoff(program: &'static str, session: SessionIR) -> Result<Launch> {

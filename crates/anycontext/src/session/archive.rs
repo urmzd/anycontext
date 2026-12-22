@@ -149,7 +149,7 @@ pub fn snapshot(tool: &dyn SessionAdapter, meta: &SessionMetaIR) -> Result<(Path
     Ok((json, true))
 }
 
-pub fn load(slug: &str, key: &str) -> Result<SessionIR> {
+fn snapshot_path(slug: &str, key: &str) -> Result<PathBuf> {
     if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(AppError::Other(
             "expected a snapshot key from search --archived".into(),
@@ -157,15 +157,35 @@ pub fn load(slug: &str, key: &str) -> Result<SessionIR> {
     }
     let current = root().join(slug).join(key).join("session.json.zst");
     if current.exists() {
-        return read_json(&current);
+        return Ok(current);
     }
-    read_json(
-        &config::shared_sessions_dir()
-            .join("archive/v1")
-            .join(slug)
-            .join(key)
-            .join("session.json.zst"),
-    )
+    Ok(config::shared_sessions_dir()
+        .join("archive/v1")
+        .join(slug)
+        .join(key)
+        .join("session.json.zst"))
+}
+
+pub fn load(slug: &str, key: &str) -> Result<SessionIR> {
+    read_json(&snapshot_path(slug, key)?)
+}
+
+/// A pinned key identifies a snapshot directory. Check the transcript against
+/// its own metadata as well as the requested tool before forwarding content.
+pub fn load_pinned(slug: &str, key: &str) -> Result<SessionIR> {
+    let path = snapshot_path(slug, key)?;
+    let meta: SessionMetaIR = serde_json::from_slice(&fs::read(path.with_file_name("meta.json"))?)?;
+    if meta.tool_slug != slug {
+        return Err(AppError::Other("Snapshot identity mismatch".into()));
+    }
+    checked_session(read_json(&path)?, &meta)
+}
+
+pub fn checked_session(session: SessionIR, meta: &SessionMetaIR) -> Result<SessionIR> {
+    if session.id != meta.id || session.tool_slug != meta.tool_slug {
+        return Err(AppError::Other("Snapshot identity mismatch".into()));
+    }
+    Ok(session)
 }
 
 pub fn list() -> Result<Vec<SessionMetaIR>> {
