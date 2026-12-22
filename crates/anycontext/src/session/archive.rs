@@ -88,6 +88,7 @@ pub fn snapshot(tool: &dyn SessionAdapter, meta: &SessionMetaIR) -> Result<(Path
     // Keep distinct files with a shared session ID (including Gemini checkpoints).
     let mut hash = Sha256::new();
     hash.update(src.as_os_str().as_encoded_bytes());
+    let origin = hex::encode(hash.clone().finalize());
     hash.update([0]);
     let mut input = fs::File::open(src)?;
     let mut buf = [0; 65536];
@@ -138,6 +139,12 @@ pub fn snapshot(tool: &dyn SessionAdapter, meta: &SessionMetaIR) -> Result<(Path
     write_json(&tmp.path().join("session.json.zst"), &session)?;
     serde_json::to_writer(fs::File::create(tmp.path().join("meta.json"))?, meta)?;
     fs::write(tmp.path().join("source-key"), original_key)?;
+    // Order revisions without relying on directory order or a copied file's mtime.
+    let revision = (origin, chrono::Utc::now());
+    serde_json::to_writer(
+        fs::File::create(tmp.path().join("revision.json"))?,
+        &revision,
+    )?;
     fs::rename(tmp.path(), dest)?;
     Ok((json, true))
 }
@@ -214,4 +221,36 @@ pub fn list() -> Result<Vec<SessionMetaIR>> {
     }
     rows.sort_by_key(|m| std::cmp::Reverse(m.started_at));
     Ok(rows)
+}
+
+/// Only collapse revisions captured from the same file. Legacy snapshots
+/// without provenance and distinct checkpoints require an explicit key.
+pub fn newest_revision(rows: &[SessionMetaIR]) -> Option<&Path> {
+    let mut origin = None;
+    let mut newest = None;
+    let mut tied = false;
+    for row in rows {
+        let path = row.source_path.as_deref()?;
+        if rows.len() == 1 {
+            return Some(path);
+        }
+        let data = fs::read(path.with_file_name("revision.json")).ok()?;
+        let (key, captured): (String, chrono::DateTime<chrono::Utc>) =
+            serde_json::from_slice(&data).ok()?;
+        if origin
+            .replace(key.clone())
+            .is_some_and(|previous| previous != key)
+        {
+            return None;
+        }
+        match newest {
+            Some((time, _)) if time > captured => (),
+            Some((time, _)) if time == captured => tied = true,
+            _ => {
+                newest = Some((captured, path));
+                tied = false;
+            }
+        }
+    }
+    newest.filter(|_| !tied).map(|(_, path)| path)
 }

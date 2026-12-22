@@ -118,6 +118,30 @@ anycontext manage add owner/repo --all-tools
 anycontext session search "rate limit" --role user --since 7d
 ```
 
+## Resume a session in another tool
+
+```sh
+anycontext session list
+anycontext session resume claude <id> --dry-run
+eval "$(anycontext session shell)"  # Enable in this Bash or Zsh session
+claude resume <id>                 # Also works with codex, copilot and gemini
+```
+
+Use an exact ID. Anycontext snapshots the live transcript before launch.
+The original harness resumes eligible live sessions natively.
+Other destinations start a new conversation in the current directory.
+They receive source metadata and up to 12 recent text turns as a command-line argument.
+Local process listings and the destination provider can see that brief.
+Both `--dry-run` and `--format json` preview the arguments without launching or archiving.
+
+After source removal, Anycontext uses the latest capture of the same file.
+Use `--source codex` to resolve a conflict between tools.
+For conflicting files or older revisions, get a key from `anycontext session search --archived`.
+Run `anycontext session resume claude <key> --source codex --snapshot`.
+
+To retire AgentSpec, run `anycontext bootstrap` and invoke `/anycontext migrate` in a harness with skill commands.
+The skill checks your installation and preserves the shared store before removing legacy commands.
+
 ## Usage
 
 ```
