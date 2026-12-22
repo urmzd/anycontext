@@ -7,6 +7,7 @@ pub mod find;
 pub mod ir;
 pub mod lineage;
 pub mod render;
+pub mod resume;
 pub mod route;
 pub mod search;
 pub mod sync;

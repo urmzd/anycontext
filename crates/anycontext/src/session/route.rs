@@ -208,6 +208,12 @@ pub fn render_brief_context(session: &ir::SessionIR, note: Option<&str>) -> Stri
         .messages
         .iter()
         .filter(|msg| matches!(msg.role, ir::RoleIR::User | ir::RoleIR::Assistant))
+        // Tool-only turns must not displace the last actual conversation.
+        .filter(|msg| {
+            msg.content.iter().any(
+                |block| matches!(block,ir::ContentBlockIR::Text{text} if !text.trim().is_empty()),
+            )
+        })
         .rev()
         .take(12)
         .collect::<Vec<_>>()
