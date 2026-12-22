@@ -105,7 +105,7 @@ cargo build --release
 # Teach every installed AI tool how to use anycontext
 anycontext bootstrap
 
-# Discover all resources and link to every detected tool
+# Adopt discovered skills and agents into the shared store and repair tracked links
 anycontext sync --adopt
 
 # Launch the interactive TUI
@@ -130,8 +130,8 @@ anycontext commands --format json             # Full command tree, machine-reada
 # Status & sync
 anycontext status                             # Show managed and unmanaged resources
 anycontext status --fast                      # Skip broad filesystem scan
-anycontext sync                               # Discover, adopt, link, and verify
-anycontext sync --adopt                       # Auto-adopt all discovered resources
+anycontext sync                               # Discover resources, repair tracked links, and verify
+anycontext sync --adopt                       # Also adopt discovered resources into the store
 
 # Resource management
 anycontext manage add <source>                # Add resource (path, git URL, owner/repo)
