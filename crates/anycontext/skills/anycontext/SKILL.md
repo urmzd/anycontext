@@ -1,6 +1,6 @@
 ---
 name: anycontext
-description: Bring your context to any AI coding tool with the anycontext CLI. It keeps skills, agents, MCP servers, memories, project guides and past sessions once in ~/.agents and links them into Claude Code, Codex, Copilot, Gemini, Cursor and others. Use when the user asks for any context on a topic or project (for example, got any context on the billing work?) and past sessions or memories may hold it, when they want to install or share a skill, register an MCP server everywhere, hand a session off to another tool, group skills into profiles and turn them on or off, find out why a skill is missing from a tool, or resolve an integrity warning.
+description: Bring your context to any AI coding tool with the anycontext CLI. It keeps skills, agents, MCP servers, memories, project guides and past sessions once in ~/.agents and links them into Claude Code, Codex, Copilot, Gemini, Cursor and others. Use for /anycontext migrate, removing a legacy AgentSpec installation, resuming a session across harnesses, or when the user asks for any context on a topic or project (for example, got any context on the billing work?) and past sessions or memories may hold it, when they want to install or share a skill, register an MCP server everywhere, hand a session off to another tool, group skills into profiles and turn them on or off, find out why a skill is missing from a tool, or resolve an integrity warning.
 ---
 
 # anycontext
@@ -11,6 +11,19 @@ then choose its destinations with `manage link` or `manage add --tools`.
 
 Run `anycontext --help` for the command map, or `anycontext commands --format json`
 for the full tree as machine-readable JSON.
+
+## /anycontext migrate
+
+Use this workflow when the user requests migration from AgentSpec. For a preview, report the plan after step 1.
+This is a skill instruction. Do not invoke an `anycontext migrate` subcommand.
+
+1. Inspect `type -a agentspec anycontext`, shell aliases, startup files and package ownership. Locate both config directories under the platform config root. Check `~/Library/Application Support` on macOS and `${XDG_CONFIG_HOME:-$HOME/.config}` on Linux. If both directories exist, stop and show conflicting files before merging anything.
+2. Back up the config and affected skill copies outside the tool directories with private permissions. Record session counts and hashes under `~/.agents/sessions`. Preserve the shared store, including `agentspec-lock.yml`, which Anycontext still reads.
+3. Verify `anycontext --version`. If missing, install Anycontext through the user's package manager first. Check that the executable works independently of the legacy binary.
+4. Run `anycontext bootstrap` without force. It moves the old config when the new directory is absent and retires the bundled `agentspec-usage` skill. Preserve user-owned skills. Check for skipped copies and report backup paths.
+5. Run `anycontext status --fast` and `anycontext session search --archived --format json`. Compare inventory and session files with step 2. Stop on missing data or an unusable replacement.
+6. Update active AgentSpec invocations in the user's shell configuration at their source. Remove the old package through its owning package manager only if it owns no Anycontext files. For a verified compatibility symlink, unlink only the link. Move a verified standalone legacy executable to the private backup outside PATH. Leave unidentified files intact and report them.
+7. Check a fresh shell. Verify that `anycontext --version` works and `command -v agentspec` finds nothing. Report any remaining aliases, old skills or installation paths. Never delete session history or rewrite archived transcripts.
 
 ## Output format
 
@@ -130,6 +143,14 @@ anycontext mcp remove sr                                    # remove everywhere
 
 `mcp doctor` is the first thing to run when a server is not showing up: it lists
 every MCP-capable tool, whether it is installed, its config path, and its dialect.
+
+## Resume by ID
+
+Use `anycontext session resume <target> <id> --dry-run` to inspect context before sending it.
+Use `--source <tool>` for duplicate IDs. Use `--source <tool> --snapshot` with a snapshot key for an exact revision.
+Run without preview flags only when the user wants to launch the destination.
+A portable resume sends a brief to the destination provider. It starts a new conversation.
+In Bash or Zsh, `eval "$(anycontext session shell)"` enables `<target> resume <id>` for that shell.
 
 ## Finding past sessions
 

@@ -243,6 +243,35 @@ fn main() -> color_eyre::Result<()> {
             }
         }
         Some(Command::Session { action }) => match action {
+            SessionAction::Shell => {
+                let script = session::resume::shell();
+                if cli.format == OutputFormat::Json {
+                    println!("{}", serde_json::to_string(&script)?);
+                } else {
+                    print!("{script}");
+                }
+            }
+            SessionAction::Resume {
+                target,
+                id,
+                source,
+                snapshot,
+                dry_run,
+            } => {
+                let json = cli.format == OutputFormat::Json;
+                let launch = session::resume::resolve(
+                    &target,
+                    &id,
+                    source.as_deref(),
+                    snapshot,
+                    dry_run || json,
+                )?;
+                if json || dry_run {
+                    println!("{}", serde_json::to_string_pretty(&launch)?);
+                } else {
+                    launch.start()?;
+                }
+            }
             SessionAction::Archive { source } => {
                 let report = session::archive::run(source.as_deref())?;
                 if cli.format == OutputFormat::Json {

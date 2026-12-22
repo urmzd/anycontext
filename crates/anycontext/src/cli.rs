@@ -818,6 +818,23 @@ pub enum PlansAction {
 
 #[derive(Subcommand)]
 pub enum SessionAction {
+    /// Print Bash and Zsh functions for <harness> resume <id>
+    Shell,
+    /// Resume a live or archived session in Claude, Codex, Copilot or Gemini
+    Resume {
+        target: String,
+        /// Exact session ID, or a snapshot key with --snapshot
+        id: String,
+        /// Restrict lookup to one source harness
+        #[arg(long)]
+        source: Option<String>,
+        /// Read an immutable snapshot from session search --archived
+        #[arg(long, requires = "source")]
+        snapshot: bool,
+        /// Preview the launch arguments without archiving or starting a harness
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Store compressed originals and normalized JSON locally for one or all tools
     Archive { source: Option<String> },
     /// Show the policy for routing or syncing context between sessions and fleet panes

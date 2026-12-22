@@ -1750,7 +1750,9 @@ fn bootstrap_migrates_state_from_before_the_rename() {
     assert!(!cfg.contains("agentspec"), "{cfg}");
     for dir in [".agents/skills", ".claude/skills"] {
         assert!(!home.join(dir).join("agentspec-usage").exists(), "{dir}");
-        assert!(home.join(dir).join("anycontext/SKILL.md").exists(), "{dir}");
+        let skill = fs::read_to_string(home.join(dir).join("anycontext/SKILL.md")).unwrap();
+        assert!(skill.contains("## /anycontext migrate"), "{dir}");
+        assert!(skill.contains("anycontext session resume"), "{dir}");
     }
 }
 
