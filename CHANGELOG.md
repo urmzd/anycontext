@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.23.0 -->
+## 0.23.0 (2026-12-22)
+
+### Features
+
+- **session**: resume across harnesses and guide AgentSpec migration (#48) ([e6566f7](https://github.com/urmzd/anycontext/commit/e6566f7e0b0b3d30e6204b89feaa990c188081c6))
+
+[Full Changelog](https://github.com/urmzd/anycontext/compare/v0.22.0...v0.23.0)
+
+
 <!-- sr:release 0.22.0 -->
 ## 0.22.0 (2026-12-17)
 
