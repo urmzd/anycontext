@@ -198,7 +198,7 @@ anycontext session archive codex              # Include compressed Codex transcr
 anycontext session search --archived "slack" --role user --format json
 anycontext session import claude /path/to/session.json.zst  # Render a brief Markdown handoff
 anycontext session list                    # newest sessions across all sources
-anycontext session list --source claude --limit 50
+anycontext session list claude --limit 50
 anycontext session find                    # interactive fuzzy picker
 anycontext session export claude --last -o handoff.md
 anycontext session sync claude codex --last # portable handoff staged for another tool
