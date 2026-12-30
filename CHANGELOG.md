@@ -82,6 +82,19 @@
 [Full Changelog](https://github.com/urmzd/agentspec/compare/v0.16.1...v0.17.0)
 
 
+## 0.16.1 (2026-11-21)
+
+### Bug Fixes
+
+- **sync**: reconcile ordinary change so it is not reported as an integrity issue (#33) ([cddba42](https://github.com/urmzd/agentspec/commit/cddba429abe54be5918978b07a3f81405d37f4d1))
+
+### Misc
+
+- move docs into the scaffold-docs layout (#30) ([9e5d5a3](https://github.com/urmzd/agentspec/commit/9e5d5a310baebdc720eb7d425b35681ace8ba34c))
+
+[Full Changelog](https://github.com/urmzd/agentspec/compare/v0.16.0...v0.16.1)
+
+
 ## 0.16.0 (2026-11-20)
 
 ### Features
@@ -107,6 +120,15 @@
 - **deps**: replace serde_yaml_ng with maintained serde_norway (#29) ([f046ee7](https://github.com/urmzd/agentspec/commit/f046ee7fc69e78a4f94e49510c1a3dcf0d1fb294))
 
 [Full Changelog](https://github.com/urmzd/agentspec/compare/v0.15.4...v0.15.5)
+
+
+## 0.15.4 (2026-10-29)
+
+### Bug Fixes
+
+- **deps**: patch vulnerable dependencies (#28) ([fe17fff](https://github.com/urmzd/agentspec/commit/fe17fff600ff5fad850fcf612e4258b20a702e84))
+
+[Full Changelog](https://github.com/urmzd/agentspec/compare/v0.15.3...v0.15.4)
 
 
 ## 0.15.3 (2026-10-29)
