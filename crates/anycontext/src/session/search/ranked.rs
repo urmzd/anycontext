@@ -1,0 +1,361 @@
+//! Query-local statistics only. Keep the evidence for matching messages, never
+//! a corpus of transcripts or an index that could go stale between invocations.
+use super::{
+    MessageMatch, RoleIR, SearchQuery, SearchResult, SessionIR, block_text, collapse, excerpt,
+};
+use crate::error::{AppError, Result};
+use std::collections::HashMap;
+
+pub(super) struct Ranker {
+    terms: HashMap<String, usize>,
+    variants: HashMap<String, usize>,
+    phrase: String,
+    sensitive: bool,
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+}
+
+// Avoid treating question boilerplate as evidence. Keep negation, numbers,
+// short identifiers and non-English words.
+fn filler(s: &str) -> bool {
+    const STOP: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "did", "do",
+        "does", "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "me", "my",
+        "of", "on", "or", "our", "s", "that", "the", "this", "to", "was", "we", "were", "what",
+        "when", "where", "which", "who", "why", "with", "would", "you", "your",
+    ];
+    STOP.contains(&s)
+}
+
+fn stem(word: &str) -> &str {
+    if word.len() >= 5 && word.is_ascii() && !["ss", "us", "is"].iter().any(|s| word.ends_with(s)) {
+        word.strip_suffix('s').unwrap_or(word)
+    } else {
+        word
+    }
+}
+
+impl Ranker {
+    pub(super) fn build(q: &SearchQuery) -> Result<Option<Self>> {
+        if !q.ranked {
+            return Ok(None);
+        }
+        let mut phrase = collapse(q.text.as_deref().unwrap_or_default());
+        if !q.case_sensitive {
+            phrase = phrase.to_lowercase();
+        }
+        let mut terms = HashMap::new();
+        for word in words(&phrase).filter(|s| !filler(s)) {
+            let index = terms.len();
+            terms.entry(stem(word).to_owned()).or_insert(index);
+        }
+        if terms.is_empty() || terms.len() > 64 {
+            return Err(AppError::Other(
+                "--ranked needs 1 to 64 distinct content words".into(),
+            ));
+        }
+        // Precompute likely typing errors once. Bound the expansion and
+        // preserve case-sensitive searches and identifiers containing digits.
+        let mut variants = HashMap::new();
+        if !q.case_sensitive {
+            for (term, &index) in &terms {
+                if !(8..=32).contains(&term.len()) || !term.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                for i in 1..term.len() {
+                    let mut shorter = term.clone();
+                    shorter.remove(i);
+                    let mut swapped = term.as_bytes().to_vec();
+                    swapped.swap(i - 1, i);
+                    for variant in [shorter, String::from_utf8(swapped).expect("ASCII term")] {
+                        variants
+                            .entry(variant)
+                            .and_modify(|old: &mut usize| *old = (*old).min(index))
+                            .or_insert(index);
+                    }
+                }
+            }
+        }
+        Ok(Some(Self {
+            variants,
+            terms,
+            phrase,
+            sensitive: q.case_sensitive,
+        }))
+    }
+
+    pub(super) fn collect(&self, session: &SessionIR, q: &SearchQuery) -> Evidence {
+        let mut evidence = Evidence {
+            counts: vec![0.; self.terms.len()],
+            hits: Vec::new(),
+            length: 0,
+        };
+        let first_prompt = session.messages.iter().position(|m| m.role == RoleIR::User);
+        for (index, message) in session.messages.iter().enumerate() {
+            if !q.roles.is_empty() && !q.roles.contains(&message.role) {
+                continue;
+            }
+            let mut best: Option<Hit> = None;
+            for block in &message.content {
+                let (kind, tool, text) = block_text(block);
+                let lower;
+                let body = if self.sensitive {
+                    text.as_ref()
+                } else {
+                    lower = text.to_lowercase();
+                    &lower
+                };
+                let mut mask = 0u64;
+                let mut exact = 0u64;
+                let mut tf = [0u8; 64];
+                let mut positions = [0; 64];
+                let mut start = 0;
+                let mut span = usize::MAX;
+                let mut length = 0;
+                let weight = match (kind, message.role) {
+                    ("text", RoleIR::User) => 1.25,
+                    ("text", _) => 1.,
+                    _ => 0.25,
+                };
+                for (pos, word) in words(body).enumerate() {
+                    length = pos + 1;
+                    let word = stem(word);
+                    let (i, confidence) = if let Some(&i) = self.terms.get(word) {
+                        exact |= 1 << i;
+                        (i, 1.)
+                    } else if word.len() >= 7
+                        && let Some(&i) = self.variants.get(word)
+                    {
+                        (i, 0.4)
+                    } else {
+                        continue;
+                    };
+                    let bit = 1u64 << i;
+                    // Keep the tightest span covering the maximum distinct terms.
+                    let new_term = mask & bit == 0;
+                    mask |= bit;
+                    tf[i] = tf[i].saturating_add(1);
+                    positions[i] = pos;
+                    let first = positions[..self.terms.len()]
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| mask & (1 << j) != 0)
+                        .map(|(_, &p)| p)
+                        .min()
+                        .unwrap();
+                    if new_term || pos - first + 1 < span {
+                        start = first;
+                        span = pos - first + 1;
+                    }
+                    evidence.counts[i] += weight * confidence;
+                }
+                evidence.length += length;
+                if mask == 0 {
+                    continue;
+                }
+                let line = collapse(&text);
+                let phrase = if self.sensitive {
+                    line.contains(&self.phrase)
+                } else {
+                    line.to_lowercase().contains(&self.phrase)
+                };
+                // Use word positions, not folded byte offsets: Unicode lowercasing can expand.
+                let at = line
+                    .char_indices()
+                    .filter(|(i, c)| {
+                        c.is_alphanumeric() && !line[..*i].ends_with(char::is_alphanumeric)
+                    })
+                    .nth(start)
+                    .map_or(0, |(i, _)| i);
+                let proximity = mask.count_ones() as f64 / span as f64;
+                let prompt = if first_prompt == Some(index) && kind == "text" {
+                    1.25
+                } else {
+                    1.
+                };
+                let confidence = 0.4 + 0.6 * exact.count_ones() as f64 / mask.count_ones() as f64;
+                let quality = confidence
+                    * weight
+                    * prompt
+                    * (1. + 0.25 * proximity + if phrase { 0.6 } else { 0. })
+                    / (1. + (length as f64 / 150.).ln_1p() * 0.25);
+                if best.as_ref().is_none_or(|b| {
+                    quality * mask.count_ones() as f64 > b.quality * b.mask.count_ones() as f64
+                }) {
+                    best = Some(Hit {
+                        mask,
+                        quality,
+                        tf: tf[..self.terms.len()].into(),
+                        length,
+                        score: 0.,
+                        imported_tool: kind == "text"
+                            && (body.contains("<bash-input>")
+                                || body.starts_with("[external_agent_tool_")),
+                        message: MessageMatch {
+                            index,
+                            role: message.role,
+                            timestamp: message.timestamp,
+                            kind,
+                            tool,
+                            excerpt: excerpt(&line, at, q.context, q.full),
+                        },
+                    });
+                }
+            }
+            if let Some(hit) = best {
+                evidence.hits.push(hit);
+            }
+        }
+        evidence
+    }
+
+    pub(super) fn finish(
+        &self,
+        candidates: Vec<(SearchResult, Evidence)>,
+        scanned: usize,
+        q: &SearchQuery,
+    ) -> Vec<SearchResult> {
+        let idf: Vec<_> = (0..self.terms.len())
+            .map(|i| {
+                let df = candidates.iter().filter(|(_, e)| e.counts[i] > 0.).count();
+                ((scanned as f64 + 1.) / (df as f64 + 0.5)).ln()
+            })
+            .collect();
+        let mut message_df = vec![0; idf.len()];
+        let mut n = 0;
+        for (_, e) in &candidates {
+            n += e.hits.len();
+            for h in &e.hits {
+                for (df, count) in message_df.iter_mut().zip(&h.tf) {
+                    *df += usize::from(*count != 0);
+                }
+            }
+        }
+        let weights: Vec<_> = idf
+            .iter()
+            .zip(message_df)
+            .map(|(w, df)| w + ((n as f64 + 1.) / (df as f64 + 0.5)).ln())
+            .collect();
+        let mut scored = Vec::new();
+        for (mut result, mut e) in candidates {
+            let score = e.rank(&idf, &weights);
+            // Child agents often repeat the parent request verbatim.
+            let origin = if result.lineage.is_child() { 0.5 } else { 1. };
+            let relevance = origin * score;
+            result.matches = e
+                .hits
+                .into_iter()
+                .take(q.hits_per_session)
+                .map(|h| h.message)
+                .collect();
+            scored.push((relevance, result));
+        }
+        scored.sort_by(|(a, x), (b, y)| {
+            b.total_cmp(a)
+                .then(y.started_at.cmp(&x.started_at))
+                .then(x.tool.cmp(&y.tool))
+                .then(x.id.cmp(&y.id))
+        });
+        scored.into_iter().take(q.limit).map(|(_, r)| r).collect()
+    }
+}
+
+struct Hit {
+    mask: u64,
+    quality: f64,
+    length: usize,
+    score: f64,
+    imported_tool: bool,
+    tf: Box<[u8]>,
+    message: MessageMatch,
+}
+
+pub(super) struct Evidence {
+    counts: Vec<f64>,
+    length: usize,
+    hits: Vec<Hit>,
+}
+
+impl Evidence {
+    fn rank(&mut self, idf: &[f64], weights: &[f64]) -> f64 {
+        // Saturation prevents repeated tool output from dominating a direct answer.
+        // Long coding sessions contain many incidental mentions, often in tool logs.
+        let k = 1.2 * (1. + (self.length as f64 / 1500.).ln_1p());
+        let session: f64 = self
+            .counts
+            .iter()
+            .zip(idf)
+            .map(|(&tf, &w)| w * tf * 2.2 / (tf + k))
+            .sum();
+        let mut best = 0.0_f64;
+        let mut previous = None;
+        for h in &mut self.hits {
+            let coverage: f64 = idf
+                .iter()
+                .zip(&h.tf)
+                .filter(|(_, tf)| **tf > 0)
+                .map(|(w, _)| w)
+                .sum();
+            best = best.max(h.quality * coverage);
+            // Rank passages independently of session length. A direct reply
+            // inherits some context from its question, never from a filtered role.
+            let k = 0.8 + 0.4 * (h.length as f64 / 100.).ln_1p();
+            let lexical: f64 = weights
+                .iter()
+                .zip(&h.tf)
+                .map(|(w, &tf)| {
+                    let t = f64::from(tf);
+                    w * t * 2.2 / (k + t)
+                })
+                .sum();
+            let mut score = lexical * h.quality.sqrt();
+            if h.message.role == RoleIR::Assistant && h.message.kind == "text" {
+                score *= 1.15;
+                if let Some((index, context)) = previous
+                    && index + 1 == h.message.index
+                {
+                    score += 0.45 * context;
+                }
+            }
+            previous = (h.message.role == RoleIR::User).then_some((h.message.index, score));
+            // Imported shell transcripts can appear as user text. Keep their
+            // contribution to finding the session, but prefer the actual rationale.
+            h.score = if h.imported_tool { score * 0.25 } else { score };
+        }
+        // Supporting details in nearby turns help distinguish the actual
+        // decision from another mention of the same feature. Only use
+        // eligible hits, and never propagate a bonus through a whole thread.
+        let mut support = vec![0.0_f64; self.hits.len()];
+        for (i, h) in self.hits.iter().enumerate() {
+            for (j, next) in self.hits.iter().enumerate().skip(i + 1).take(6) {
+                let distance = next.message.index - h.message.index;
+                if distance > 6 {
+                    break;
+                }
+                let decay = 0.45 / (distance as f64).sqrt();
+                support[i] = support[i].max(decay * next.score);
+                support[j] = support[j].max(decay * h.score);
+            }
+        }
+        for (hit, bonus) in self.hits.iter_mut().zip(support) {
+            if hit.message.kind == "text" {
+                hit.score += bonus;
+            }
+        }
+        self.hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(b.message.index.cmp(&a.message.index))
+        });
+
+        session + best + 0.15 * self.hits[0].score
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.hits.len()
+    }
+}

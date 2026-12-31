@@ -398,6 +398,7 @@ fn main() -> color_eyre::Result<()> {
                 limit,
                 hits,
                 context,
+                ranked,
                 regex,
                 case_sensitive,
                 full,
@@ -405,6 +406,7 @@ fn main() -> color_eyre::Result<()> {
             } => {
                 let q = session::search::SearchQuery {
                     text: query,
+                    ranked,
                     regex,
                     case_sensitive,
                     sources,

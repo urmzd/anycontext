@@ -116,7 +116,20 @@ anycontext manage add owner/repo --all-tools
 
 # Find the session where you asked about rate limiting
 anycontext session search "rate limit" --role user --since 7d
+anycontext session search "why did we change the rollout policy" --ranked
 ```
+
+## Find a past decision
+
+Use `session search --ranked` when you remember the topic but cannot recall the exact phrase.
+It scores partial matches using word rarity, proximity and nearby replies.
+It searches local transcripts without a database, model download or persistent index.
+Use `--role user` to find your own wording. Read the matched passage before treating it as a decision.
+
+Ranked search scores the newest 500 eligible transcripts by default.
+Narrow the dates or raise `--scan` if the report says it stopped early.
+With `--archived`, it keeps the newest snapshot when revision records prove a common origin.
+Literal search still includes older versions. See the [retrieval benchmarks](benchmarks/README.md).
 
 ## Resume a session in another tool
 

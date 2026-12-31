@@ -869,7 +869,12 @@ file, and tool filters then scan the surviving transcripts message by message.
 assistant restating it. Each JSON result carries an export_command that prints
 the full session.
 
+Use --ranked for a question or words in any order. It accepts partial matches
+and ranks the scanned sessions before applying --limit. Check the excerpts.
+Use --scan to include older sessions beyond the newest 500.
+
 Examples:
+  anycontext session search \"why did we change the rollout policy\" --ranked
   anycontext session search \"rate limit\" --role user
   anycontext session search --source copilot --project anycontext --since 7d --format json
   anycontext session search \"cargo\\s+build\" --regex --hits 10 --context 400
@@ -910,6 +915,9 @@ Examples:
         /// Excerpt width in characters around each match
         #[arg(long, default_value = "160")]
         context: usize,
+        /// Rank by term rarity, phrase and proximity across the scan window
+        #[arg(long, requires = "query", conflicts_with = "regex")]
+        ranked: bool,
         /// Treat the query as a regular expression
         #[arg(long)]
         regex: bool,

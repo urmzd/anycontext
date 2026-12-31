@@ -6,6 +6,9 @@
 //! scanned message by message. Role filters make the common case — "find my own
 //! prompt, not the assistant's restatement of it" — a single flag.
 
+mod ranked;
+use ranked::{Evidence, Ranker};
+use std::borrow::Cow;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -15,9 +18,8 @@ use serde::Serialize;
 
 use crate::error::{AppError, Result};
 
-use super::adapters;
-use super::discover;
 use super::ir::{ContentBlockIR, MessageIR, RoleIR, SessionIR, SessionMetaIR};
+use super::{adapters, discover};
 
 /// Everything the user asked for, resolved from CLI flags.
 #[derive(Debug, Clone)]
@@ -25,6 +27,7 @@ pub struct SearchQuery {
     /// Text to look for. `None` lists sessions matching the metadata filters.
     pub text: Option<String>,
     pub regex: bool,
+    pub ranked: bool,
     pub case_sensitive: bool,
     /// Tool slugs to search, empty means all available.
     pub sources: Vec<String>,
@@ -55,6 +58,7 @@ impl Default for SearchQuery {
         Self {
             text: None,
             regex: false,
+            ranked: false,
             case_sensitive: false,
             sources: Vec::new(),
             roles: Vec::new(),
@@ -227,7 +231,11 @@ struct Prefilter(Vec<regex::bytes::Regex>);
 
 impl Prefilter {
     fn build(q: &SearchQuery) -> Self {
-        let Some(text) = q.text.as_deref().filter(|t| !t.is_empty() && !q.regex) else {
+        let Some(text) = q
+            .text
+            .as_deref()
+            .filter(|t| !t.is_empty() && !q.regex && !q.ranked)
+        else {
             return Self(Vec::new());
         };
         let mut words: Vec<&str> = text
@@ -269,7 +277,7 @@ enum Scan {
     Unreadable,
     /// Parsed, but did not satisfy the query.
     Miss,
-    Hit(Box<SearchResult>),
+    Hit(Box<SearchResult>, Option<Evidence>),
 }
 
 fn scan_one(
@@ -277,6 +285,7 @@ fn scan_one(
     q: &SearchQuery,
     matcher: &Matcher,
     pre: &Prefilter,
+    ranker: Option<&Ranker>,
     archived: bool,
 ) -> Scan {
     if !pre.may_match(meta.source_path.as_deref()) {
@@ -320,28 +329,30 @@ fn scan_one(
 
     // Per-message hits are only meaningful for a text query; --file and
     // --tool-used qualify the session as a whole.
-    let all: Vec<MessageMatch> = if matcher.is_noop() {
-        Vec::new()
-    } else {
-        session
-            .messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| match_message(i, m, matcher, q))
-            .collect()
-    };
-    if all.is_empty() && !matcher.is_noop() {
+    let mut shown = Vec::new();
+    let evidence = ranker.map(|r| r.collect(&session, q));
+    let mut count = 0;
+    if let Some(e) = &evidence {
+        count = e.len();
+    } else if !matcher.is_noop() {
+        for (i, m) in session.messages.iter().enumerate() {
+            if let Some(hit) = match_message(i, m, matcher, q) {
+                count += 1;
+                if shown.len() < q.hits_per_session {
+                    shown.push(hit);
+                }
+            }
+        }
+    }
+    if count == 0 && !matcher.is_noop() {
         return Scan::Miss;
     }
-
-    let count = all.len();
-    let shown = all.into_iter().take(q.hits_per_session).collect();
     let mut result = to_result(&session, shown, count);
     if archived {
         result.archive = meta.source_path.clone();
         result.tool = meta.tool_slug.clone();
     }
-    Scan::Hit(Box::new(result))
+    Scan::Hit(Box::new(result), evidence)
 }
 
 fn contains_ci(haystack: Option<&str>, needle: &str) -> bool {
@@ -391,34 +402,50 @@ fn excerpt(collapsed: &str, at: usize, width: usize, full: bool) -> String {
     if full {
         return collapsed.to_string();
     }
-    let chars: Vec<char> = collapsed.chars().collect();
-    if chars.len() <= width {
-        return collapsed.to_string();
+    if width >= collapsed.len() {
+        return collapsed.to_owned();
     }
-    let center = collapsed[..at.min(collapsed.len())].chars().count();
-    let start = center.saturating_sub(width / 4);
-    let end = (start + width).min(chars.len());
-    let start = end.saturating_sub(width);
+    // Walk only the visible window, even for megabyte tool outputs.
+    let mut start = collapsed[..at]
+        .char_indices()
+        .rev()
+        .take(width / 4)
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = collapsed[start..]
+        .char_indices()
+        .nth(width)
+        .map_or(collapsed.len(), |(i, _)| start + i);
+    if end == collapsed.len() {
+        start = collapsed
+            .char_indices()
+            .rev()
+            .take(width)
+            .last()
+            .map_or(end, |(i, _)| i);
+    }
     let mut out = String::new();
     if start > 0 {
         out.push('…');
     }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
+    out.push_str(&collapsed[start..end]);
+    if end < collapsed.len() {
         out.push('…');
     }
     out
 }
 
 /// Searchable text for one content block, plus its kind and tool name.
-fn block_text(block: &ContentBlockIR) -> (&'static str, Option<String>, String) {
+fn block_text(block: &ContentBlockIR) -> (&'static str, Option<String>, Cow<'_, str>) {
     match block {
-        ContentBlockIR::Text { text } => ("text", None, text.clone()),
-        ContentBlockIR::ToolUse { name, input, .. } => {
-            ("tool_use", Some(name.clone()), format!("{name} {input}"))
-        }
-        ContentBlockIR::ToolResult { content, .. } => ("tool_result", None, content.clone()),
-        ContentBlockIR::Unknown { raw } => ("unknown", None, raw.to_string()),
+        ContentBlockIR::Text { text } => ("text", None, Cow::Borrowed(text)),
+        ContentBlockIR::ToolUse { name, input, .. } => (
+            "tool_use",
+            Some(name.clone()),
+            Cow::Owned(format!("{name} {input}")),
+        ),
+        ContentBlockIR::ToolResult { content, .. } => ("tool_result", None, Cow::Borrowed(content)),
+        ContentBlockIR::Unknown { raw } => ("unknown", None, Cow::Owned(raw.to_string())),
     }
 }
 
@@ -486,8 +513,7 @@ fn to_result(session: &SessionIR, matches: Vec<MessageMatch>, match_count: usize
     }
 }
 
-/// Run the search. Sessions are visited newest first, so `--limit` returns the
-/// most recent matches rather than an arbitrary slice.
+/// Visit sessions newest first. Ranked searches apply the result limit after scoring.
 pub fn search(q: &SearchQuery, archived: bool) -> Result<SearchReport> {
     search_scoped(q, archived, |_| true)
 }
@@ -498,6 +524,7 @@ pub fn search_scoped(
     archived: bool,
     include: impl Fn(&SessionMetaIR) -> bool,
 ) -> Result<SearchReport> {
+    let ranker = Ranker::build(q)?;
     let matcher = Matcher::build(q)?;
     let sources: Vec<String> = (if archived {
         adapters::all_session_adapters()
@@ -516,14 +543,35 @@ pub fn search_scoped(
         )));
     }
 
-    let candidates: Vec<SessionMetaIR> = (if archived {
+    let mut candidates: Vec<SessionMetaIR> = (if archived {
         super::archive::list()?
     } else {
-        discover::discover_all_sessions()?
+        discover::discover_where(|slug| sources.iter().any(|s| s == slug))?
     })
     .into_iter()
     .filter(|m| passes_meta(m, q) && include(m))
     .collect();
+
+    if archived && q.ranked {
+        // Repeated snapshots should not drown out independent evidence.
+        // Keep ambiguous revisions and unrelated files with a shared ID.
+        candidates.sort_by(|a, b| (&a.tool_slug, &a.id).cmp(&(&b.tool_slug, &b.id)));
+        let mut stale = std::collections::HashSet::new();
+        for rows in candidates.chunk_by(|a, b| a.tool_slug == b.tool_slug && a.id == b.id) {
+            if rows.len() > 1
+                && let Some(newest) = super::archive::newest_revision(rows)
+            {
+                stale.extend(
+                    rows.iter()
+                        .filter_map(|m| m.source_path.as_ref())
+                        .filter(|path| path.as_path() != newest)
+                        .cloned(),
+                );
+            }
+        }
+        candidates.retain(|m| m.source_path.as_ref().is_none_or(|p| !stale.contains(p)));
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.started_at));
+    }
 
     // Roles narrow which messages a query may match. Without a query there is
     // nothing to narrow, and reporting every message of that role would bury
@@ -544,7 +592,9 @@ pub fn search_scoped(
     let mut prefiltered = 0usize;
     let mut truncated = false;
 
-    if !needs_load {
+    if q.limit == 0 || (needs_load && q.scan == 0) {
+        truncated = !candidates.is_empty();
+    } else if !needs_load {
         truncated = candidates.len() > q.limit;
         results = candidates
             .iter()
@@ -570,32 +620,43 @@ pub fn search_scoped(
             .collect();
     } else {
         let pre = Prefilter::build(q);
+        let mut ranked = Vec::new();
         // Scan in parallel chunks, then fold each chunk in candidate order.
-        // Order keeps results newest first, and chunking lets --limit and
-        // --scan stop the search without reading everything. Work done past
-        // the stopping point inside the last chunk is discarded.
+        // Never schedule more parses than the remaining scan budget.
+        // Prefiltered and unreadable files leave room for another batch.
         let chunk = (rayon::current_num_threads() * 4).max(16);
-        'outer: for (ci, group) in candidates.chunks(chunk).enumerate() {
+        let mut offset = 0;
+        'outer: while offset < candidates.len() {
+            let size = chunk.min(q.scan - scanned).min(candidates.len() - offset);
+            let group = &candidates[offset..offset + size];
             let outcomes: Vec<Scan> = group
                 .par_iter()
-                .map(|meta| scan_one(meta, q, &matcher, &pre, archived))
+                .map(|meta| scan_one(meta, q, &matcher, &pre, ranker.as_ref(), archived))
                 .collect();
-            for (i, outcome) in outcomes.into_iter().enumerate() {
+            for outcome in outcomes {
+                offset += 1;
                 match outcome {
                     Scan::Prefiltered => prefiltered += 1,
                     Scan::Unreadable => {}
                     Scan::Miss => scanned += 1,
-                    Scan::Hit(r) => {
+                    Scan::Hit(r, evidence) => {
                         scanned += 1;
-                        results.push(*r);
+                        if let Some(e) = evidence {
+                            ranked.push((*r, e));
+                        } else {
+                            results.push(*r);
+                        }
                     }
                 }
                 if results.len() >= q.limit || scanned >= q.scan {
                     // Stopped with candidates left over.
-                    truncated = ci * chunk + i + 1 < candidates.len();
+                    truncated = offset < candidates.len();
                     break 'outer;
                 }
             }
+        }
+        if let Some(ranker) = ranker {
+            results = ranker.finish(ranked, scanned, q);
         }
     }
 

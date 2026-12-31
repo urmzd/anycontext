@@ -157,7 +157,16 @@ In Bash or Zsh, `eval "$(anycontext session shell)"` enables `<target> resume <i
 `session search` scans transcripts from Claude Code, Codex, GitHub Copilot, and
 Gemini CLI. Filter before you read.
 
+For a topic or a question, start with `--ranked`. The results can match only some query words.
+Read the excerpts and verify the source before inferring a preference or decision.
+For the user's wording, add `--role user`. For answers, leave the role open.
+If `truncated` is true, narrow the dates or raise `--scan` above its default of 500.
+Use literal search for an exact phrase or an older revision of an archived session.
+
 ```sh
+# When you remember the topic but not the words
+anycontext session search "why did we change the rollout policy" --ranked --format json
+
 # What did I ask about rate limiting, in my own words only?
 anycontext session search "rate limit" --role user
 
@@ -181,6 +190,7 @@ anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 | `--tool-used <name>` | session called that tool |
 | `--since` / `--until` | `2026-01-31`, RFC 3339, or a relative age like `7d`, `24h` |
 | `--limit` / `--hits` / `--context` | sessions returned, matches per session, excerpt width |
+| `--ranked` | score sessions before applying `--limit`, incompatible with `--regex` |
 | `--regex`, `--case-sensitive`, `--full` | pattern mode, exact case, whole matched messages |
 
 Every JSON result carries an `export_command`, so the follow-up is mechanical:

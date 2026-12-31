@@ -2,6 +2,7 @@ use crate::error::{AppError, Result};
 use crate::session::adapter::SessionAdapter;
 use crate::session::ir::*;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -332,7 +333,7 @@ fn quick_parse_meta(path: &Path) -> Result<SessionMetaIR> {
             }
         }
 
-        if cwd.is_some() && started_at.is_some() && first_prompt.is_some() {
+        if cwd.is_some() && started_at.is_some() && (first_prompt.is_some() || lineage.is_child()) {
             break;
         }
     }
@@ -373,12 +374,10 @@ impl SessionAdapter for CodexSessionAdapter {
     fn list_sessions(&self) -> Result<Vec<SessionMetaIR>> {
         let dir = sessions_dir()?;
         let files = find_all_session_files(&dir)?;
-        let mut sessions = Vec::new();
-        for path in files {
-            if let Ok(meta) = quick_parse_meta(&path) {
-                sessions.push(meta);
-            }
-        }
+        let mut sessions: Vec<_> = files
+            .par_iter()
+            .filter_map(|path| quick_parse_meta(path).ok())
+            .collect();
         crate::session::lineage::link(&mut sessions);
         sessions.sort_by_key(|b| std::cmp::Reverse(b.started_at));
         Ok(sessions)

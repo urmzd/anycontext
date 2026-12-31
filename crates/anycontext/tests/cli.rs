@@ -3006,3 +3006,249 @@ fn archive_links_nested_agents_and_preserves_legacy_keys() {
     assert_eq!(session("root")["delegations"][0]["is_error"], true);
     assert_eq!(session("root")["messages"][1]["role"], "tool");
 }
+
+#[test]
+fn ranked_search_scores_before_limiting_and_keeps_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    for i in 0..20 {
+        write_claude_session(
+            home,
+            "-tmp-proj",
+            &format!("noise-{i}"),
+            "a cache entry",
+            "cache eviction",
+        );
+    }
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "decision",
+        "eviction for the build caches",
+        "done",
+    );
+    let path = home.join(".claude/projects/-tmp-proj/decision.jsonl");
+    let old = fs::read_to_string(&path)
+        .unwrap()
+        .replace("2026-01-02", "2025-01-02");
+    fs::write(path, old).unwrap();
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "how did we cache eviction",
+            "--ranked",
+            "--role",
+            "user",
+            "--hits",
+            "1",
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["scanned"], 21);
+    assert_eq!(v["truncated"], false);
+    assert_eq!(v["matched"], 1);
+    let r = &v["results"][0];
+    assert_eq!(r["id"], "decision");
+    assert_eq!(r["matches"][0]["role"], "user");
+    assert_eq!(r["matches"][0]["index"], 0);
+    assert_eq!(
+        r["export_command"],
+        "anycontext session export claude decision"
+    );
+}
+
+#[test]
+fn ranked_search_handles_corrections_and_obeys_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "prefs",
+        "Consider the old deploy workflow",
+        "Always use blue-green deployments",
+    );
+    let path = home.join(".claude/projects/-tmp-proj/prefs.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args([
+                "session", "search", "--ranked", "--role", "user", "--format", "json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    assert_eq!(run(&["canary"])["matched"], 0);
+    text.push_str(r#"{"type":"user","message":{"content":"Correction: use canary for the deploy workflow."}}"#);
+    fs::write(&path, text).unwrap();
+    let v = run(&["workflow canary deploy", "--hits", "1"]);
+    assert_eq!(v["results"][0]["matches"][0]["index"], 2);
+    assert_eq!(v["results"][0]["match_count"], 2);
+    assert_eq!(run(&["CANARY", "--case-sensitive"])["matched"], 0);
+    assert_eq!(run(&["canary", "--project", "unrelated"])["matched"], 0);
+    assert_eq!(run(&["canary", "--scan", "0"])["scanned"], 0);
+    assert_eq!(run(&["canary", "--limit", "0"])["matched"], 0);
+    assert_eq!(
+        run(&["canary", "--hits", "0"])["results"][0]["match_count"],
+        1
+    );
+    assert_eq!(run(&["canary", "--file", "lib.rs"])["matched"], 0);
+    assert_eq!(run(&["canary", "--tool-used", "Bash"])["matched"], 0);
+}
+
+#[test]
+fn ranked_search_rejects_ambiguous_modes_and_empty_queries() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--regex", "thing"], &["what is the"], &["..."]] {
+        anycontext(tmp.path())
+            .args(["session", "search", "--ranked"])
+            .args(args)
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn ranked_archive_consolidates_only_proven_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["--format", "json", "session"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    for prompt in ["deploy using blue", "deploy using green"] {
+        write_claude_session(home, "-tmp-proj", "prefs", prompt, "done");
+        assert_eq!(run(&["archive", "claude"])["stored"], 1);
+    }
+    let search = || run(&["search", "deploy", "--archived", "--ranked"]);
+    let v = search();
+    assert_eq!(v["scanned"], 1);
+    assert_eq!(
+        v["results"][0]["matches"][0]["excerpt"],
+        "deploy using green"
+    );
+    assert!(
+        v["results"][0]["export_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--archived")
+    );
+    assert_eq!(run(&["search", "blue", "--archived"])["matched"], 1);
+    assert_eq!(
+        run(&["search", "blue", "--archived", "--ranked"])["matched"],
+        0
+    );
+    write_claude_session(home, "-tmp-other", "prefs", "deploy checkpoint", "done");
+    assert_eq!(run(&["archive", "claude"])["stored"], 1);
+    assert_eq!(
+        search()["matched"],
+        3,
+        "different sources sharing an ID are ambiguous"
+    );
+}
+
+#[test]
+fn ranked_excerpt_uses_the_tightest_span_and_keeps_unicode_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let prompt = format!(
+        "İstanbul cache {}東京 cache_invalidation",
+        "filler ".repeat(60)
+    );
+    write_claude_session(home, "-tmp-proj", "span", &prompt, "does not match");
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--ranked",
+            "invalidation cache",
+            "--format",
+            "json",
+            "--context",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    let excerpt = v["results"][0]["matches"][0]["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("東京 cache_invalidation"), "{excerpt}");
+}
+
+#[test]
+fn ranked_reply_can_outrank_its_prompt_without_changing_the_session_rank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "reply",
+        "Which queue stores messages?",
+        "The retry queue stores failed messages.",
+    );
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--ranked",
+            "where are messages stored in the queue",
+            "--format",
+            "json",
+            "--hits",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["results"][0]["matches"][0]["role"], "assistant");
+    assert_eq!(v["results"][0]["match_count"], 2);
+}
+
+#[test]
+fn ranked_search_recovers_long_word_typos_and_respects_exact_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "notes",
+        "Archive the notebook prototype",
+        "done",
+    );
+    for query in ["noteebook", "notebook", "notbeook"] {
+        let out = anycontext(home)
+            .args(["session", "search", "--ranked", query, "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(stdout_json(&out.stdout)["matched"], 1, "{query}");
+    }
+    for mode in [&["--ranked", "--case-sensitive"][..], &[]] {
+        let out = anycontext(home)
+            .args(["session", "search", "noteebook", "--format", "json"])
+            .args(mode)
+            .output()
+            .unwrap();
+        assert_eq!(stdout_json(&out.stdout)["matched"], 0);
+    }
+}
