@@ -9,7 +9,9 @@
 mod ranked;
 use ranked::{Evidence, Ranker};
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rayon::prelude::*;
@@ -235,9 +237,8 @@ impl Matcher {
 ///
 /// Holds every ASCII word (letters, digits, `_`, at least 3 long) of a literal
 /// query. A transcript can only match if each word appears somewhere in its
-/// file, because JSON encoders write those characters unescaped. Words with
-/// other characters are left out, since JSON may escape them. Regex queries
-/// get no prefilter: their literals cannot be pulled out safely.
+/// file or JSON escapes hide a possible match. Regex and ranked queries skip
+/// the prefilter because they do not require all the literal words.
 struct Prefilter(Vec<regex::bytes::Regex>);
 
 impl Prefilter {
@@ -273,10 +274,37 @@ impl Prefilter {
         if self.0.is_empty() || path.is_some_and(|p| p.extension().is_some_and(|e| e == "zst")) {
             return true;
         }
-        let Some(bytes) = path.and_then(|p| std::fs::read(p).ok()) else {
+        let Some(mut file) = path.and_then(|p| std::fs::File::open(p).ok()) else {
             return true;
         };
-        self.0.iter().all(|re| re.is_match(&bytes))
+        // A single transcript may be several gigabytes. Keep enough overlap
+        // for a Unicode case-folded word or an escape across the read boundary.
+        const WINDOW: usize = 64 * 1024;
+        let longest = self.0.iter().map(|r| r.as_str().len()).max().unwrap_or(0);
+        let overlap = longest.saturating_mul(4).max(6);
+        if overlap >= WINDOW {
+            return true;
+        }
+        static ESCAPED: LazyLock<regex::bytes::Regex> =
+            LazyLock::new(|| regex::bytes::Regex::new(r"\\u[0-9A-Fa-f]{4}").unwrap());
+        let mut needed: Vec<_> = self.0.iter().collect();
+        let mut bytes = vec![0; WINDOW + overlap];
+        let mut carry = 0;
+        loop {
+            let n = match file.read(&mut bytes[carry..]) {
+                Ok(0) => return false,
+                Ok(n) => n,
+                Err(_) => return true,
+            };
+            let used = carry + n;
+            let chunk = &bytes[..used];
+            needed.retain(|r| !r.is_match(chunk));
+            if needed.is_empty() || ESCAPED.is_match(chunk) {
+                return true;
+            }
+            carry = overlap.min(used);
+            bytes.copy_within(used - carry..used, 0);
+        }
     }
 }
 
@@ -315,7 +343,11 @@ fn scan_one(
             let Some(adapter) = adapters::adapter_for_tool(&meta.tool_slug) else {
                 return Scan::Unreadable;
             };
-            adapter.load_from_meta(meta)
+            if q.ranked || q.prompts || q.roles == [RoleIR::User] {
+                adapter.load_text_from_meta(meta)
+            } else {
+                adapter.load_from_meta(meta)
+            }
         }
     };
     let Ok(session) = loaded else {
@@ -412,7 +444,14 @@ fn slug_matches(requested: &str, slug: &str) -> bool {
 /// runs against this same collapsed form, so the match offset always lines up
 /// with the window that gets cut.
 fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// Cut a window of `width` characters centred on a match at byte offset `at`
@@ -488,6 +527,7 @@ impl SearchQuery {
             "# AGENTS.md",
             "<environment_context>",
             "<system-reminder>",
+            "<artifact-content-authored-by-others/>",
             "<command-name>",
             "<local-command-",
             "[external_agent_tool_",
@@ -1016,6 +1056,24 @@ limit again"}"#,
             !pre.may_match(Some(&no)),
             "missing word 'rate' must rule the file out"
         );
+    }
+
+    #[test]
+    fn prefilter_keeps_boundary_matches_and_escaped_letters() {
+        let pre = Prefilter::build(&SearchQuery {
+            text: Some("alpha cobalt".into()),
+            ..Default::default()
+        });
+        let mut body = "alpha ".to_owned();
+        body.push_str(&" ".repeat(64 * 1024 + 16));
+        body.push_str("cobalt");
+        assert!(pre.may_match(Some(&tmp("split.jsonl", &body))));
+        assert!(pre.may_match(Some(&tmp(
+            "escape.jsonl",
+            r#"{"text":"alpha cob\u0061lt"}"#
+        ))));
+        body.push_str(&" ".repeat(130_000));
+        assert!(!pre.may_match(Some(&tmp("missing.jsonl", &body.replace("alpha", "omega")))));
     }
 
     #[test]

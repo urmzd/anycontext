@@ -30,7 +30,7 @@ def main():
                 env={"HOME": home, "RAYON_NUM_THREADS": "3", "PATH": os.defpath}))
 
         def search(query, *flags):
-            return cli("search", query, "--prompts", "--limit", "all", "--hits", "all", *flags)
+            return cli("search", query, "--limit", "all", "--hits", "all", *flags)
 
         def score(topic, value, *flags):
             found = search(f"{topic} delivery method", "--ranked", *flags)["results"]
@@ -40,7 +40,9 @@ def main():
             return tuple(int(any(value in m["excerpt"] for m in matches[:k])) for k in (1, 3))
 
         # Append corrections without deleting earlier instructions.
-        scores = {"live": [], "snapshot": []}
+        modes = {"live": (), "snapshot": ("--archived",), "prompts": ("--prompts",),
+                 "snapshot-prompts": ("--archived", "--prompts")}
+        scores = {mode: [] for mode in modes}
         for step, template in enumerate(CHANGES):
             active = {}
             for i, topic in enumerate(TOPICS):
@@ -53,8 +55,8 @@ def main():
                                       "message": {"content": message}}), file=f)
             assert cli("archive", "claude")["stored"] == len(TOPICS)
             for topic, value in active.items():
-                scores["live"].append(score(topic, value))
-                scores["snapshot"].append(score(topic, value, "--archived"))
+                for mode, flags in modes.items():
+                    scores[mode].append(score(topic, value, *flags))
 
         ranked = search("delivery", "--archived", "--ranked")
         exact = search("delivery", "--archived")
@@ -73,6 +75,7 @@ def main():
         for scope, values in scores.items():
             print(scope, len(values), *(sum(v) for v in zip(*values)))
         print("snapshots", exact["matched"], "consolidated", ranked["matched"], "stale", 0)
+        assert all(hit for values in scores.values() for hit, _ in values)
 
 
 if __name__ == "__main__":

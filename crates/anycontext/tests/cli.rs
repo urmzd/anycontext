@@ -3017,6 +3017,67 @@ fn archive_links_nested_agents_and_preserves_legacy_keys() {
 }
 
 #[test]
+fn ranked_search_omits_encoded_media_without_changing_exports_or_turn_indices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("media.jsonl");
+    let encoded = "opaqueImageBytes".repeat(12000);
+    let rows = [
+        serde_json::json!({"type":"user","message":{"content":"Inspect the render"}}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Read","id":"call","input":{"path":"preview.png"}}
+        ]}}),
+        serde_json::json!({"type":"user","toolUseResult":{"unused":encoded},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"call","content":[
+                {"type":"image","source":{"type":"base64","data":encoded,"media_type":"image/png"}},
+                {"type":"text","text":"The preview shows saffron tiles"}
+            ]}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":"Keep saffron"}}),
+        serde_json::json!({"type":"user","message":{"content":"<artifact-content-authored-by-others/>\nThe summarized conversation included saffron"}}),
+    ];
+    let contents = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&source, &contents).unwrap();
+    let search = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["session", "search", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)
+    };
+    let result = search(&["saffron", "--ranked", "--role", "tool", "--full"]);
+    let hit = &result["results"][0]["matches"][0];
+    assert_eq!(hit["index"], 2);
+    let excerpt = hit["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("saffron tiles") && excerpt.contains("image/png"));
+    assert!(!excerpt.contains("opaqueImageBytes"));
+    let prompts = search(&["saffron", "--prompts"]);
+    assert_eq!(prompts["results"][0]["match_count"], 1);
+    assert_eq!(prompts["results"][0]["matches"][0]["index"], 3);
+    assert_eq!(search(&["opaqueImageBytes"])["matched"], 1);
+    let export = home.join("full.json");
+    anycontext(home)
+        .args(["session", "export", "claude", "media", "-o"])
+        .arg(&export)
+        .assert()
+        .success();
+    let doc = stdout_json(&fs::read(export).unwrap());
+    let original = doc["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(original.contains(&encoded));
+    assert_eq!(fs::read_to_string(source).unwrap(), contents);
+}
+
+#[test]
 fn ranked_search_scores_before_limiting_and_keeps_evidence() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -3687,19 +3748,12 @@ fn ranked_prompts_break_ties_with_later_corrections_and_keep_specific_matches() 
     let text = fs::read_to_string(&path).unwrap()
         + r#"{"type":"user","message":{"content":"Use green for invoice alerts."}}"#;
     fs::write(path, text).unwrap();
-    let first = |query: &str| {
+    let first = |query: &str, flags: &[&str]| {
         let out = anycontext(home)
             .args([
-                "session",
-                "search",
-                query,
-                "--ranked",
-                "--prompts",
-                "--format",
-                "json",
-                "--hits",
-                "1",
+                "session", "search", query, "--ranked", "--format", "json", "--hits", "1",
             ])
+            .args(flags)
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -3707,9 +3761,11 @@ fn ranked_prompts_break_ties_with_later_corrections_and_keep_specific_matches() 
             .as_u64()
             .unwrap()
     };
-    assert_eq!(first("invoice alerts"), 2);
-    assert_eq!(first("original invoice alerts"), 0);
-    assert_eq!(first("amber invoice alerts"), 0);
+    for flags in [&[][..], &["--prompts"], &["--role", "user"]] {
+        assert_eq!(first("invoice alerts", flags), 2);
+        assert_eq!(first("original invoice alerts", flags), 0);
+        assert_eq!(first("amber invoice alerts", flags), 0);
+    }
 }
 
 #[test]

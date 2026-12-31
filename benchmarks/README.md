@@ -1,7 +1,7 @@
 # Session retrieval benchmarks
 
 The retrieval runners use temporary local files and send no questions to a model.
-They measure which evidence the CLI retrieves. The optional activation runner calls a model.
+They measure which evidence the CLI retrieves. The optional Claude and Codex runners call models.
 We used these datasets during development. These scores are not blind estimates.
 
 ## Skill activation
@@ -18,8 +18,6 @@ Controls include a product recall, a retrieval metric, a reminder and a question
 The runner counts a real `Skill` call to `recall-history` or `anycontext`.
 The model could only select skills. We included Mnemonist, import-memory and rag as competing skills.
 Model versions, tool permissions and other installed skills can change the results.
-In three separate read-only Codex trials, the agent called the CLI and recovered a corrected rollout choice.
-Those trials used a synthetic project with one transcript. They did not measure performance across the whole corpus.
 
 The following optional command uses your Claude account and may incur charges.
 It sends synthetic prompts and skill metadata to Claude. Include only trusted skills.
@@ -32,14 +30,44 @@ python3 benchmarks/activation.py target/release/anycontext \
   --competitor ~/.agents/skills/rag
 ```
 
+### Installed Codex skills
+
+The optional [Codex runner](codex_recall.py) uses an installed CLI, your skill catalog and your Codex account.
+It sends synthetic prompts, skill instructions and retrieved fixture evidence to the model. It may incur charges.
+It points session discovery at a temporary home. It disables memory reads, web search, subagents and file writes.
+Run `python3 benchmarks/codex_recall.py --case happened` for one prompt. Omit `--case happened` to run all twelve.
+
+In the initial ten history trials, Codex opened the skill, ran search, returned the fixture ID and answered with the corrected choice.
+On a repeat of “what happened here?” it read the transcript directly and skipped the CLI.
+Two unrelated controls triggered neither the skill nor the CLI.
+The test checks actual command output and the corrected window and port. It does not grade the entire answer.
+All prompts use the same fictional conversation, stored outside the code directory.
+In four separate trials with the transcript inside the project and access limited to project files,
+Codex read the transcript directly. It recovered the choice but never invoked Anycontext.
+
 ## Corrections and archive consolidation
 
 `python3 benchmarks/updates.py target/release/anycontext` appends four instructions for each of twelve topics.
-After every round it writes a snapshot and searches both live and archived prompts.
-The latest choice ranked first in 48/48 live queries and 48/48 archived queries.
+After every round it writes a snapshot and searches live and archived sessions.
+The latest choice ranked first in 48/48 live queries and 48/48 archived queries, both with and without `--prompts`.
+These are the same 48 cases replayed in four modes.
 Ranked search returned twelve current sessions from 48 snapshots. Literal search retained the older instructions.
 After a rewrite removed an obsolete term, ranked search returned zero stale matches.
 This exercise tests evidence selection after updates. It trains no model and creates no permanent summaries.
+
+## Memory use with screenshots
+
+Run `python3 benchmarks/media.py target/release/anycontext --images 128` separately for each release build.
+The runner writes 128 synthetic image payloads and their duplicate tool metadata into one 256 MiB Claude transcript.
+It checks that a caption near the end stays searchable at the same message index.
+Each invocation reports the median of three runs and the maximum child-process resident memory.
+
+| Local macOS run | Median search time | Peak memory |
+| --- | ---: | ---: |
+| Ranked search at fb08640 | 235 ms | 411.9 MiB |
+| Streaming reader | 73 ms | 18.4 MiB |
+
+These measurements depend on the machine and file cache. They exclude generating the test file.
 
 ## LongMemEval-S
 
@@ -76,12 +104,12 @@ It preserves a map back to the original message indices.
 
 | Set | First session | First five | First eight | Mean reciprocal rank |
 | --- | ---: | ---: | ---: | ---: |
-| Funes Memory | 93/240 | 138/240 | 146/240 | 0.465 |
+| Funes Memory | 94/240 | 137/240 | 144/240 | 0.465 |
 | ShareGPT English | 96/100 | 98/100 | 98/100 | 0.970 |
 
 For long coding sessions, try `--ranked --limit 8 --hits 6`.
-With six excerpts per session, Funes Memory coverage rose from 146 to 182 of 240 questions.
-Median JSON size increased from 12,487 to 20,478 characters.
+With six excerpts per session, Funes Memory coverage rose from 144 to 182 of 240 questions.
+Median JSON size increased from 12,485 to 20,472.5 characters.
 The extra excerpts help when the right session ranks highly but the first three passages miss the evidence.
 
 The literal baseline found zero labeled messages on both sets using the full question.

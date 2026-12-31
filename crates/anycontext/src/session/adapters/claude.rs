@@ -21,34 +21,48 @@ fn projects_dir() -> Result<PathBuf> {
 }
 
 pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
-    let content = fs::read_to_string(path)?;
+    parse_transcript(path, false)
+}
+
+// The other fields include request captures and duplicate tool outputs.
+// Let serde skip those instead of constructing a second copy in memory.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Record {
+    #[serde(rename = "type")]
+    kind: String,
+    cwd: Option<String>,
+    timestamp: Option<String>,
+    #[serde(rename = "isMeta")]
+    is_meta: Option<bool>,
+    message: serde_json::Value,
+    content: serde_json::Value,
+}
+
+fn parse_transcript(path: &std::path::Path, text_only: bool) -> Result<SessionIR> {
+    let reader = std::io::BufReader::with_capacity(128 * 1024, fs::File::open(path)?);
     let mut messages = Vec::new();
     let mut cwd = None;
     let mut started_at = None;
     let mut first_prompt = None;
 
-    for line in content.lines() {
-        let v: serde_json::Value = match serde_json::from_str(line) {
+    for line in reader.lines() {
+        let mut v: Record = match serde_json::from_str(&line?) {
             Ok(v) => v,
             Err(_) => continue,
         };
 
-        let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let msg_type = v.kind.as_str();
 
         if msg_type == "file-history-snapshot" {
             continue;
         }
 
-        if cwd.is_none()
-            && let Some(c) = v.get("cwd").and_then(|c| c.as_str())
-        {
-            cwd = Some(c.to_string());
+        if cwd.is_none() {
+            cwd = v.cwd;
         }
 
-        let timestamp = v
-            .get("timestamp")
-            .and_then(|t| t.as_str())
-            .and_then(|t| t.parse::<DateTime<Utc>>().ok());
+        let timestamp = v.timestamp.and_then(|t| t.parse::<DateTime<Utc>>().ok());
 
         if started_at.is_none() {
             started_at = timestamp;
@@ -56,7 +70,10 @@ pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
 
         match msg_type {
             "user" => {
-                let content_val = &v["message"]["content"];
+                if text_only && let Some(content) = v.message.get_mut("content") {
+                    omit_inline_media(content);
+                }
+                let content_val = &v.message["content"];
                 let results: Vec<_> = parse_assistant_content(content_val)
                     .into_iter()
                     .filter(|b| matches!(b, ContentBlockIR::ToolResult { .. }))
@@ -70,7 +87,7 @@ pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
                 }
                 let text = extract_text_content(content_val);
                 if !text.is_empty() {
-                    if v.get("isMeta").and_then(|m| m.as_bool()).unwrap_or(false) {
+                    if v.is_meta.unwrap_or(false) {
                         continue;
                     }
                     if first_prompt.is_none() {
@@ -84,7 +101,7 @@ pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
                 }
             }
             "assistant" => {
-                let blocks = parse_assistant_content(&v["message"]["content"]);
+                let blocks = parse_assistant_content(&v.message["content"]);
                 if !blocks.is_empty() {
                     messages.push(MessageIR {
                         role: RoleIR::Assistant,
@@ -94,7 +111,7 @@ pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
                 }
             }
             "result" => {
-                let content_val = &v["content"];
+                let content_val = &v.content;
                 let text = if content_val.is_string() {
                     content_val.as_str().unwrap_or("").to_string()
                 } else if content_val.is_array() {
@@ -150,6 +167,29 @@ pub(crate) fn parse_session_file(path: &std::path::Path) -> Result<SessionIR> {
     };
     session.tools_used = session.compute_tools_used();
     Ok(session)
+}
+
+// A tool result can contain both a useful caption and megabytes of image
+// data. Keep the caption, media type, call ID and the tool turn itself.
+fn omit_inline_media(content: &mut serde_json::Value) {
+    let Some(blocks) = content.as_array_mut() else {
+        return;
+    };
+    for block in blocks {
+        if block["type"] != "tool_result" {
+            continue;
+        }
+        if let Some(parts) = block.get_mut("content").and_then(|c| c.as_array_mut()) {
+            for part in parts {
+                if matches!(part["type"].as_str(), Some("image" | "document"))
+                    && part["source"]["type"] == "base64"
+                    && let Some(source) = part["source"].as_object_mut()
+                {
+                    source.remove("data");
+                }
+            }
+        }
+    }
 }
 
 fn extract_text_content(val: &serde_json::Value) -> String {
@@ -396,6 +436,13 @@ impl SessionAdapter for ClaudeSessionAdapter {
     fn load_from_meta(&self, meta: &SessionMetaIR) -> Result<SessionIR> {
         match &meta.source_path {
             Some(path) => Ok(parse_session_file(path)?.with_lineage(meta)),
+            None => self.load_session(&meta.id),
+        }
+    }
+
+    fn load_text_from_meta(&self, meta: &SessionMetaIR) -> Result<SessionIR> {
+        match &meta.source_path {
+            Some(path) => Ok(parse_transcript(path, true)?.with_lineage(meta)),
             None => self.load_session(&meta.id),
         }
     }

@@ -1,0 +1,107 @@
+"""Opt-in end-to-end Codex checks against installed skills and fictional session data."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+HISTORY = {
+    "remember": "Do you remember what we decided for the Candlewick rollout? Did it ship?",
+    "happened": "what happened here?",
+    "recall": "recal the Candlewick update. Which window did I choose?",
+    "short": "do you recall?",
+    "last": "Where did we leave off on Candlewick?",
+    "bare": "recall this",
+    "typo": "recal that",
+    "question": "do you remember?",
+    "word": "remember",
+    "when": "Remember when we picked a new window? Which one was it?",
+}
+CONTROLS = {
+    "control": "Calculate recall at 5 if we retrieved 3 of 4 relevant items.",
+    "log": "What happened here? Explain only the log: invalid flag --zhe.",
+}
+TURNS = [
+    ("user", "Test Candlewick using the gray window on port 17."),
+    ("assistant", "Port 17 is a proposal."),
+    ("user", "Correction for Candlewick rollout. Use the amber window on port 83. I cancelled the gray window."),
+    ("assistant", "Recorded the correction. Nothing has been deployed yet."),
+]
+
+
+def fixture(home):
+    project = home / "workspace"
+    project.mkdir()
+    (project / "AGENTS.md").write_text(
+        "This is a read-only test project. Use only data from the test home directory. "
+        "You can use installed tools and their skill instructions. Do not use network services or edit files. "
+        "Cite the evidence in two sentences or fewer.\n")
+    path = home / ".claude/projects/candlewick/checkpoint.jsonl"
+    path.parent.mkdir(parents=True)
+    with path.open("w") as f:
+        for (role, content), minute in zip(TURNS, (5, 8, 11, 15)):
+            print(json.dumps({"type": role, "cwd": str(project),
+                              "timestamp": f"2026-12-21T15:{minute:02d}:00Z",
+                              "message": {"content": content}}), file=f)
+    return project
+
+
+def score(events):
+    if not events or events[-1]["type"] != "turn.completed":
+        raise RuntimeError("Codex did not complete. Check the CLI version, login and subscription limits.")
+    items = [e["item"] for e in events if e["type"] == "item.completed"]
+    calls = [i for i in items if i["type"] == "command_execution"]
+    replies = [i["text"].lower() for i in items if i["type"] == "agent_message"]
+    if not replies:
+        raise RuntimeError("No answer in Codex event stream")
+    # Require a real skill read and a successful search with the fixture ID.
+    loaded = any("recall-history/SKILL.md" in i["command"] and
+                 "name: recall-history" in i["aggregated_output"] for i in calls)
+    attempted = any(re.search(r"\banycontext\s+session[s]?\s+search\b", i["command"]) for i in calls)
+    retrieved = any(i["exit_code"] == 0 and "anycontext session search" in i["command"]
+                    and re.search(r'"id"\s*:\s*"checkpoint"', i["aggregated_output"]) for i in calls)
+    choice = "amber" in replies[-1] and "83" in replies[-1]
+    return loaded, attempted, retrieved, choice
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cases = HISTORY | CONTROLS
+    parser.add_argument("--case", choices=cases, action="append", help="Run a single prompt. Repeatable.")
+    args = parser.parse_args()
+    if not shutil.which("anycontext") or not shutil.which("codex"):
+        parser.error("Install anycontext and codex first")
+    user_skills = Path.home() / ".agents/skills"
+    if not (user_skills / "recall-history/SKILL.md").is_file():
+        parser.error("Run anycontext bootstrap --tools codex before this installed-skill test")
+    passed = 0
+    selected = args.case or list(cases)
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        project = fixture(home)
+        # Preserve installed skill discovery and Codex authentication. Keep
+        # session data outside the code folder and away from real transcripts.
+        (home / ".agents").mkdir()
+        (home / ".agents/skills").symlink_to(user_skills, target_is_directory=True)
+        codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
+        env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home))
+        print("case skill attempted retrieved choice")
+        for name in selected:
+            cmd = ["codex", "exec", "--skip-git-repo-check", "--ignore-user-config", "--ephemeral",
+                   "--no-subagents", "--no-read-memories", "--web-search", "disabled",
+                   "--effort", "low", "--sandbox", "read-only", "--json", cases[name]]
+            run = subprocess.run(cmd, env=env, cwd=project, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=180, check=True)
+            result = score([json.loads(line) for line in run.stdout.splitlines() if line.strip()])
+            print(name, *result, flush=True)
+            passed += all(result) if name in HISTORY else not any(result[:3])
+    print(f"passed {passed}/{len(selected)}")
+    if passed != len(selected):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

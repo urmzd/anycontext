@@ -81,7 +81,7 @@ impl Ranker {
                 }
             }
         }
-        let recent_prompts = (q.prompts || q.roles == [RoleIR::User])
+        let recent_prompts = (q.roles.is_empty() || q.roles.contains(&RoleIR::User))
             && !words(&phrase).any(|w| matches!(w, "first" | "original" | "initial" | "earliest"));
         Ok(Some(Self {
             recent_prompts,
@@ -214,6 +214,7 @@ impl Ranker {
                     quality * mask.count_ones() as f64 > b.quality * b.mask.count_ones() as f64
                 }) {
                     best = Some(Hit {
+                        opening: first_prompt == Some(index) && kind == "text",
                         mask,
                         quality,
                         tf: tf[..self.terms.len()].into(),
@@ -331,6 +332,7 @@ impl Ranker {
 }
 
 struct Hit {
+    opening: bool,
     mask: u64,
     quality: f64,
     length: usize,
@@ -360,6 +362,7 @@ impl Evidence {
             .map(|(&tf, &w)| w * tf * 2.2 / (tf + k))
             .sum();
         let mut best = 0.0_f64;
+        let mut opening = 0.;
         let mut previous = None;
         for h in &mut self.hits {
             let coverage: f64 = idf
@@ -369,6 +372,11 @@ impl Evidence {
                 .map(|(w, _)| w)
                 .sum();
             best = best.max(h.quality * coverage);
+            // In tool-heavy sessions the opening request captures the task.
+            // A single word in the opening is not enough to establish intent.
+            if self.progress && h.opening && !h.imported_tool && h.mask.count_ones() >= 2 {
+                opening = h.quality * coverage;
+            }
             // Rank passages independently of session length. A direct reply
             // inherits some context from its question, never from a filtered role.
             let k = 0.8 + 0.4 * (h.length as f64 / 100.).ln_1p();
@@ -433,7 +441,7 @@ impl Evidence {
             self.hits[2..=i].rotate_right(1);
         }
 
-        session + best + 0.15 * self.hits[0].score
+        session + best + 0.15 * self.hits[0].score + 0.8 * opening
     }
 
     // A later preference often reuses the same topic words without repeating
@@ -441,7 +449,8 @@ impl Evidence {
     // Preserve specific searches when an update drops a distinctive term.
     fn prefer_recent(&mut self, idf: &[f64]) {
         let first = &self.hits[0];
-        if first.mask.count_ones() < 2 || first.imported_tool {
+        if first.message.role != RoleIR::User || first.mask.count_ones() < 2 || first.imported_tool
+        {
             return;
         }
         let coverage = |mask: u64| {
@@ -458,6 +467,7 @@ impl Evidence {
             .take_while(|(_, h)| h.score >= first.score * 0.7)
             .filter(|(_, h)| {
                 h.message.index > first.message.index
+                    && h.message.role == RoleIR::User
                     && h.message.kind == "text"
                     && !h.imported_tool
                     && (h.mask & first.mask).count_ones() >= 2

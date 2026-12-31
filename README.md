@@ -133,6 +133,8 @@ It searches local transcripts without a database, model download or persistent i
 Use `--prompts` for user text in root sessions. It skips known context and tool wrappers.
 Use `--role user` to include user messages in agent threads.
 Read the matched passage before treating it as a decision.
+Ranked search skips inline image and document bytes in live Claude tool results.
+The text, media types and message positions remain available. Literal search and exports preserve the payloads.
 
 Search checks up to 500 transcripts by default. A larger `--limit` raises this default to the same number.
 An explicit `--scan` always wins. Use `--scan all` for a ranked search across all eligible transcripts.
