@@ -2,6 +2,7 @@ use crate::error::{AppError, Result};
 use crate::session::adapter::SessionAdapter;
 use crate::session::ir::*;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -155,26 +156,11 @@ pub(crate) fn parse_session_file(path: &Path) -> Result<SessionIR> {
                         let blocks = parse_codex_content(&payload["content"]);
                         if !blocks.is_empty() {
                             if role == RoleIR::User {
-                                let all_system = blocks.iter().all(|b| match b {
-                                    ContentBlockIR::Text { text: t } => {
-                                        let trimmed = t.trim();
-                                        trimmed.starts_with('<')
-                                            || trimmed.starts_with("# AGENTS.md")
-                                            || trimmed.starts_with("# ")
-                                                && trimmed.contains("instructions")
-                                    }
-                                    _ => false,
-                                });
-                                // Skip before capturing first_prompt so
-                                // injected context never becomes the prompt.
-                                if all_system {
+                                let Some(text) = user_text(&blocks) else {
                                     continue;
-                                }
-                                if first_prompt.is_none()
-                                    && let Some(ContentBlockIR::Text { text: t }) = blocks.first()
-                                    && !t.starts_with('<')
-                                {
-                                    first_prompt = Some(t.chars().take(100).collect());
+                                };
+                                if first_prompt.is_none() {
+                                    first_prompt = Some(text.chars().take(100).collect());
                                 }
                             }
                             messages.push(MessageIR {
@@ -287,6 +273,22 @@ fn parse_codex_content(val: &serde_json::Value) -> Vec<ContentBlockIR> {
     blocks
 }
 
+// Use the same prompt rules in discovery and full transcript parsing.
+// Recent Codex clients emit response items without a user_message event.
+fn user_text(blocks: &[ContentBlockIR]) -> Option<&str> {
+    blocks.iter().find_map(|block| {
+        let ContentBlockIR::Text { text } = block else {
+            return None;
+        };
+        let trimmed = text.trim_start();
+        (!trimmed.is_empty()
+            && (!trimmed.starts_with('<') || trimmed.starts_with("<pasted_content"))
+            && !trimmed.starts_with("# AGENTS.md")
+            && !(trimmed.starts_with("# ") && trimmed.contains("instructions")))
+        .then_some(text.as_str())
+    })
+}
+
 fn quick_parse_meta(path: &Path) -> Result<SessionMetaIR> {
     let mut session_id = extract_session_id_from_filename(path);
     let mut lineage = Lineage::default();
@@ -297,7 +299,7 @@ fn quick_parse_meta(path: &Path) -> Result<SessionMetaIR> {
     let mut first_prompt = None;
 
     let mut own_meta = false;
-    for line in reader.lines().take(20).map_while(|l| l.ok()) {
+    for line in reader.lines().take(64).map_while(|l| l.ok()) {
         let v: serde_json::Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
@@ -320,6 +322,16 @@ fn quick_parse_meta(path: &Path) -> Result<SessionMetaIR> {
             }
         }
 
+        if entry_type == "response_item"
+            && !lineage.is_child()
+            && first_prompt.is_none()
+            && v["payload"]["type"] == "message"
+            && v["payload"]["role"] == "user"
+            && let Some(text) = user_text(&parse_codex_content(&v["payload"]["content"]))
+        {
+            first_prompt = Some(text.chars().take(100).collect());
+        }
+
         if entry_type == "event_msg" && !lineage.is_child() {
             let payload = &v["payload"];
             let evt_type = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -332,7 +344,7 @@ fn quick_parse_meta(path: &Path) -> Result<SessionMetaIR> {
             }
         }
 
-        if cwd.is_some() && started_at.is_some() && first_prompt.is_some() {
+        if cwd.is_some() && started_at.is_some() && (first_prompt.is_some() || lineage.is_child()) {
             break;
         }
     }
@@ -373,12 +385,10 @@ impl SessionAdapter for CodexSessionAdapter {
     fn list_sessions(&self) -> Result<Vec<SessionMetaIR>> {
         let dir = sessions_dir()?;
         let files = find_all_session_files(&dir)?;
-        let mut sessions = Vec::new();
-        for path in files {
-            if let Ok(meta) = quick_parse_meta(&path) {
-                sessions.push(meta);
-            }
-        }
+        let mut sessions: Vec<_> = files
+            .par_iter()
+            .filter_map(|path| quick_parse_meta(path).ok())
+            .collect();
         crate::session::lineage::link(&mut sessions);
         sessions.sort_by_key(|b| std::cmp::Reverse(b.started_at));
         Ok(sessions)

@@ -1640,6 +1640,14 @@ fn bootstrap_installs_bundled_skills_and_links_them_into_tools() {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"anycontext"), "got {names:?}");
+    assert!(names.contains(&"recall-history"), "got {names:?}");
+    let recall = include_str!("../skills/recall-history/SKILL.md");
+    for base in [".agents", ".claude"] {
+        assert_eq!(
+            fs::read_to_string(home.join(base).join("skills/recall-history/SKILL.md")).unwrap(),
+            recall
+        );
+    }
     assert_eq!(v["skills"][0]["status"], "installed");
     assert!(
         v["skills"][0]["linked"]
@@ -2085,6 +2093,7 @@ fn session_search_json_is_single_document_when_empty() {
     let v = stdout_json(&out.stdout);
     assert_eq!(v["matched"], 0);
     assert!(v["results"].as_array().unwrap().is_empty());
+    assert!(!tmp.path().join(".agents").exists());
 }
 
 #[test]
@@ -2258,7 +2267,7 @@ fn bundled_skills_live_inside_the_published_crate() {
     // above it, so a path reaching the workspace root breaks the release
     // while compiling fine locally.
     let crate_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
-    for name in ["anycontext", "resource-conventions"] {
+    for name in ["anycontext", "recall-history", "resource-conventions"] {
         assert!(
             crate_skills.join(name).join("SKILL.md").is_file(),
             "{name}/SKILL.md must live under crates/anycontext/skills/"
@@ -3005,4 +3014,963 @@ fn archive_links_nested_agents_and_preserves_legacy_keys() {
     assert_eq!(session("root")["delegations"][0]["child"], "agent-a");
     assert_eq!(session("root")["delegations"][0]["is_error"], true);
     assert_eq!(session("root")["messages"][1]["role"], "tool");
+}
+
+#[test]
+fn ranked_search_omits_encoded_media_without_changing_exports_or_turn_indices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("media.jsonl");
+    let encoded = "opaqueImageBytes".repeat(12000);
+    let rows = [
+        serde_json::json!({"type":"user","message":{"content":"Inspect the render"}}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Read","id":"call","input":{"path":"preview.png"}}
+        ]}}),
+        serde_json::json!({"type":"user","toolUseResult":{"unused":encoded},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"call","content":[
+                {"type":"image","source":{"type":"base64","data":encoded,"media_type":"image/png"}},
+                {"type":"text","text":"The preview shows saffron tiles"}
+            ]}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":"Keep saffron"}}),
+        serde_json::json!({"type":"user","message":{"content":"<artifact-content-authored-by-others/>\nThe summarized conversation included saffron"}}),
+    ];
+    let contents = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&source, &contents).unwrap();
+    let search = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["session", "search", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)
+    };
+    let result = search(&["saffron", "--ranked", "--role", "tool", "--full"]);
+    let hit = &result["results"][0]["matches"][0];
+    assert_eq!(hit["index"], 2);
+    let excerpt = hit["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("saffron tiles") && excerpt.contains("image/png"));
+    assert!(!excerpt.contains("opaqueImageBytes"));
+    let prompts = search(&["saffron", "--prompts"]);
+    assert_eq!(prompts["results"][0]["match_count"], 1);
+    assert_eq!(prompts["results"][0]["matches"][0]["index"], 3);
+    assert_eq!(search(&["opaqueImageBytes"])["matched"], 1);
+    let export = home.join("full.json");
+    anycontext(home)
+        .args(["session", "export", "claude", "media", "-o"])
+        .arg(&export)
+        .assert()
+        .success();
+    let doc = stdout_json(&fs::read(export).unwrap());
+    let original = doc["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(original.contains(&encoded));
+    assert_eq!(fs::read_to_string(source).unwrap(), contents);
+}
+
+#[test]
+fn ranked_search_scores_before_limiting_and_keeps_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    for i in 0..20 {
+        write_claude_session(
+            home,
+            "-tmp-proj",
+            &format!("noise-{i}"),
+            "a cache entry",
+            "cache eviction",
+        );
+    }
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "decision",
+        "eviction for the build caches",
+        "done",
+    );
+    let path = home.join(".claude/projects/-tmp-proj/decision.jsonl");
+    let old = fs::read_to_string(&path)
+        .unwrap()
+        .replace("2026-01-02", "2025-01-02");
+    fs::write(path, old).unwrap();
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "how did we cache eviction",
+            "--ranked",
+            "--role",
+            "user",
+            "--hits",
+            "1",
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["scanned"], 21);
+    assert_eq!(v["truncated"], false);
+    assert_eq!(v["matched"], 1);
+    let r = &v["results"][0];
+    assert_eq!(r["id"], "decision");
+    assert_eq!(r["matches"][0]["role"], "user");
+    assert_eq!(r["matches"][0]["index"], 0);
+    assert_eq!(
+        r["export_command"],
+        "anycontext session export claude decision"
+    );
+}
+
+#[test]
+fn ranked_search_handles_corrections_and_obeys_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "prefs",
+        "Consider the old deploy workflow",
+        "Always use blue-green deployments",
+    );
+    let path = home.join(".claude/projects/-tmp-proj/prefs.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args([
+                "session", "search", "--ranked", "--role", "user", "--format", "json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    assert_eq!(run(&["canary"])["matched"], 0);
+    text.push_str(r#"{"type":"user","message":{"content":"Correction: use canary for the deploy workflow."}}"#);
+    fs::write(&path, text).unwrap();
+    let v = run(&["workflow canary deploy", "--hits", "1"]);
+    assert_eq!(v["results"][0]["matches"][0]["index"], 2);
+    assert_eq!(v["results"][0]["match_count"], 2);
+    assert_eq!(run(&["CANARY", "--case-sensitive"])["matched"], 0);
+    assert_eq!(run(&["canary", "--project", "unrelated"])["matched"], 0);
+    assert_eq!(run(&["canary", "--scan", "0"])["scanned"], 0);
+    assert_eq!(run(&["canary", "--limit", "0"])["matched"], 0);
+    assert_eq!(
+        run(&["canary", "--hits", "0"])["results"][0]["match_count"],
+        1
+    );
+    assert_eq!(run(&["canary", "--file", "lib.rs"])["matched"], 0);
+    assert_eq!(run(&["canary", "--tool-used", "Bash"])["matched"], 0);
+}
+
+#[test]
+fn ranked_search_rejects_ambiguous_modes_and_empty_queries() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--regex", "thing"], &["what is the"], &["..."]] {
+        anycontext(tmp.path())
+            .args(["session", "search", "--ranked"])
+            .args(args)
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn ranked_archive_consolidates_only_proven_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["--format", "json", "session"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    for prompt in ["deploy using blue", "deploy using green"] {
+        write_claude_session(home, "-tmp-proj", "prefs", prompt, "done");
+        assert_eq!(run(&["archive", "claude"])["stored"], 1);
+    }
+    let search = || run(&["search", "deploy", "--archived", "--ranked"]);
+    let v = search();
+    assert_eq!(v["scanned"], 1);
+    assert_eq!(
+        v["results"][0]["matches"][0]["excerpt"],
+        "deploy using green"
+    );
+    assert!(
+        v["results"][0]["export_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--archived")
+    );
+    assert_eq!(run(&["search", "blue", "--archived"])["matched"], 1);
+    assert_eq!(
+        run(&["search", "blue", "--archived", "--ranked"])["matched"],
+        0
+    );
+    write_claude_session(home, "-tmp-other", "prefs", "deploy checkpoint", "done");
+    assert_eq!(run(&["archive", "claude"])["stored"], 1);
+    assert_eq!(
+        search()["matched"],
+        3,
+        "different sources sharing an ID are ambiguous"
+    );
+}
+
+#[test]
+fn ranked_excerpt_uses_the_tightest_span_and_keeps_unicode_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let prompt = format!(
+        "İstanbul cache {}東京 cache_invalidation",
+        "filler ".repeat(60)
+    );
+    write_claude_session(home, "-tmp-proj", "span", &prompt, "does not match");
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--ranked",
+            "invalidation cache",
+            "--format",
+            "json",
+            "--context",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    let excerpt = v["results"][0]["matches"][0]["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("東京 cache_invalidation"), "{excerpt}");
+}
+
+#[test]
+fn ranked_reply_can_outrank_its_prompt_without_changing_the_session_rank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "reply",
+        "Which queue stores messages?",
+        "The retry queue stores failed messages.",
+    );
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--ranked",
+            "where are messages stored in the queue",
+            "--format",
+            "json",
+            "--hits",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["results"][0]["matches"][0]["role"], "assistant");
+    assert_eq!(v["results"][0]["match_count"], 2);
+}
+
+#[test]
+fn ranked_search_recovers_long_word_typos_and_respects_exact_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-tmp-proj",
+        "notes",
+        "Archive the notebook prototype",
+        "done",
+    );
+    for query in ["noteebook", "notebook", "notbeook"] {
+        let out = anycontext(home)
+            .args(["session", "search", "--ranked", query, "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(stdout_json(&out.stdout)["matched"], 1, "{query}");
+    }
+    for mode in [&["--ranked", "--case-sensitive"][..], &[]] {
+        let out = anycontext(home)
+            .args(["session", "search", "noteebook", "--format", "json"])
+            .args(mode)
+            .output()
+            .unwrap();
+        assert_eq!(stdout_json(&out.stdout)["matched"], 0);
+    }
+}
+
+#[test]
+fn session_export_json_files_round_trip_through_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(home, "-demo", "abc", "please investigate", "report");
+    for name in ["session.json", "session.json.zst", "handoff.md"] {
+        let out = anycontext(home)
+            .args([
+                "session", "export", "claude", "abc", "--format", "json", "-o", name,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(stdout_json(&out.stdout)["path"], name);
+        let bytes = fs::read(home.join(name)).unwrap();
+        if name.ends_with(".md") {
+            assert!(bytes.starts_with(b"# Session Handoff"));
+            continue;
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let data = if name.ends_with(".zst") {
+            zstd::decode_all(&bytes[..]).unwrap()
+        } else {
+            bytes
+        };
+        let session = stdout_json(&data);
+        assert_eq!(
+            session["messages"][0]["content"][0]["text"],
+            "please investigate"
+        );
+        let handoff = anycontext(home)
+            .args(["session", "import", "codex", name, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            handoff.status.success(),
+            "{}",
+            String::from_utf8_lossy(&handoff.stderr)
+        );
+        let path = stdout_json(&handoff.stdout);
+        assert!(
+            fs::read_to_string(path["path"].as_str().unwrap())
+                .unwrap()
+                .contains("please investigate")
+        );
+    }
+}
+
+#[test]
+fn prompt_search_omits_child_context_and_finds_modern_codex_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let message = |text: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+        )
+    };
+    let header = |id: &str, parent: Option<&str>| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"parent_thread_id":parent,"cwd":"/demo","timestamp":"2026-12-25T01:02:03Z"}})
+        )
+    };
+    let main = header("root", None)
+        + &message("# AGENTS.md instructions")
+        + &"{}\n".repeat(22)
+        + &message("discuss cache eviction")
+        + &message("This session is being continued from a previous conversation about cache")
+        + &message("cache delivery");
+    fs::write(
+        dir.join("root.jsonl.zst"),
+        zstd::encode_all(main.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("child.jsonl"),
+        header("child", Some("root")) + &message("cache child copy"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["--format", "json", "sessions"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    let list = run(&["list", "codex", "--since", "all", "--limit", "all"]);
+    assert_eq!(list, run(&["list", "--source", "codex"]));
+    let root = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "root")
+        .unwrap();
+    assert_eq!(root["first_prompt"], "discuss cache eviction");
+    let v = run(&[
+        "search",
+        "--prompts",
+        "--limit",
+        "all",
+        "--hits",
+        "all",
+        "--since",
+        "all",
+        "--scan",
+        "all",
+    ]);
+    assert_eq!(v["candidates"], 1);
+    assert_eq!(v["results"][0]["match_count"], 2);
+    assert_eq!(v["results"][0]["matches"][1]["index"], 2);
+    assert_eq!(run(&["search", "cache", "--role", "user"])["matched"], 2);
+    assert_eq!(
+        run(&["search", "cache", "--prompts", "--ranked"])["results"][0]["match_count"],
+        2
+    );
+    anycontext(home)
+        .args([
+            "session",
+            "search",
+            "cache",
+            "--prompts",
+            "--role",
+            "assistant",
+        ])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn session_search_large_limit_expands_only_an_implicit_scan_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..502 {
+        write_claude_session(
+            tmp.path(),
+            "-demo",
+            &format!("item-{i}"),
+            "archive prompts",
+            "response",
+        );
+    }
+    let run = |args: &[&str]| {
+        let out = anycontext(tmp.path())
+            .args([
+                "--format",
+                "json",
+                "session",
+                "search",
+                "--prompts",
+                "--limit",
+                "100000",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)
+    };
+    let v = run(&[]);
+    assert_eq!(v["scanned"], 502);
+    assert_eq!(v["truncated"], false);
+    let limited = run(&["--scan", "7"]);
+    assert_eq!(limited["scanned"], 7);
+    assert_eq!(limited["truncated"], true);
+}
+
+#[test]
+fn history_search_opens_exact_markdown_versions_only_when_requested() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".agents/sessions/history/claude-code/demo");
+    fs::create_dir_all(dir.join("raw")).unwrap();
+    let body = "# Deployment notes\n\n- Created: 2026-01-02 03:04 UTC\n- Folder: /projects/constellation\n- Session id: example\n\n## User\n\n*2026-01-02 03:05*\n\nUse canary releases.\n\n## Claude\n\n*2026-01-02 03:06*\n\n## User\n\nNo change until review.\n";
+    for name in ["original.md", "copy.md"] {
+        fs::write(dir.join(name), body).unwrap();
+    }
+    fs::write(dir.join("changed.md"), body.replace("canary", "staged")).unwrap();
+    for name in ["INDEX.md", "raw/other.md", "../../notes.md"] {
+        fs::write(dir.join(name), body.replace("canary", "excluded")).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("INDEX.md"), dir.join("linked.md")).unwrap();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["session", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    assert_eq!(run(&["search", "releases"])["matched"], 0);
+    assert_eq!(run(&["search", "releases", "--archived"])["matched"], 0);
+    let results = run(&[
+        "search",
+        "--history",
+        "--source",
+        "claude",
+        "--project",
+        "constellation",
+        "--prompts",
+        "--since",
+        "2026-01-02",
+        "--until",
+        "2026-01-03",
+        "--ranked",
+        "releases",
+    ]);
+    assert_eq!(results["candidates"], 2);
+    assert_eq!(results["matched"], 2);
+    for result in results["results"].as_array().unwrap() {
+        assert_eq!(result["id"], "example");
+        assert_eq!(result["message_count"], 2);
+        assert_eq!(result["match_count"], 1);
+        assert_eq!(result["matches"][0]["timestamp"], "2026-01-02T03:05:00Z");
+        let export = result["export_command"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .skip(2)
+            .collect::<Vec<_>>();
+        let rendered = run(&export);
+        let md = rendered["markdown"].as_str().unwrap();
+        assert!(md.contains(result["matches"][0]["excerpt"].as_str().unwrap()));
+        assert!(md.contains("No change until review."));
+        assert!(!md.contains("excluded"));
+    }
+    let listed = run(&["search", "--history"]);
+    assert_eq!(listed["scanned"], 0);
+    assert!(
+        listed["results"][0]["export_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--history")
+    );
+    for args in [
+        &["search", "--history", "--archived"][..],
+        &["export", "--history", "../", "path"],
+        &["export", "--history", "claude", "example"],
+    ] {
+        anycontext(home)
+            .arg("session")
+            .args(args)
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn history_search_handles_long_titles_and_explicit_utc_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".agents/sessions/history/codex");
+    fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "# {}\n\n- Created: 2026-01-01 01:02 UTC\n- Thread id: long-title\n\n## User\n\n*2026-01-01 03:04 UTC*\n\nChoose coral.\n",
+        "界".repeat(180_000)
+    );
+    fs::write(dir.join("chat.md"), body).unwrap();
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--history",
+            "coral",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = stdout_json(&out.stdout);
+    let result = &report["results"][0];
+    assert_eq!(result["id"], "long-title");
+    assert_eq!(result["summary"].as_str().unwrap().chars().count(), 240);
+    assert_eq!(result["matches"][0]["timestamp"], "2026-01-01T03:04:00Z");
+}
+
+#[test]
+fn ranked_history_distinguishes_a_reply_from_its_embedded_tool_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".agents/sessions/history/codex");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, text) in [
+        (
+            "log",
+            "Checking.\n\n[external_agent_tool_call: Bash]\ncommand: mv satellite archive\n[/external_agent_tool_call]\n[external_agent_tool_result]\nsatellite archive satellite archive\n[/external_agent_tool_result]",
+        ),
+        (
+            "reply",
+            "[external_agent_tool_call: Bash]\ncommand: pwd\n[/external_agent_tool_call]\n\nWe chose to archive the satellite project.",
+        ),
+    ] {
+        let body = format!(
+            "# Plan\n\n- Created: 2026-01-01T12:00:00Z\n- Thread id: {id}\n\n## Assistant\n\n*2026-01-01T12:01:00Z*\n\n{text}\n"
+        );
+        fs::write(dir.join(format!("{id}.md")), body).unwrap();
+    }
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--history",
+            "--ranked",
+            "satellite archive",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["matched"], 2);
+    assert_eq!(v["results"][0]["id"], "reply");
+    assert_eq!(v["results"][1]["id"], "log");
+}
+
+#[test]
+fn history_ranking_uses_the_project_only_to_disambiguate_text_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".agents/sessions/history/codex");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, folder, text) in [
+        ("ordinary", "station", "We can retire it"),
+        ("target", "satellite", "We can retire it"),
+        ("missing", "satellite", "No change today"),
+    ] {
+        let body = format!(
+            "# Plan\n\n- Created: 2026-01-01T12:00:00Z\n- Thread id: {id}\n- Folder: ~/code/{folder}\n\n## User\n\n*2026-01-01T12:01:00Z*\n\n{text}\n"
+        );
+        fs::write(dir.join(format!("{id}.md")), body).unwrap();
+    }
+    for query in [
+        "why retire satellite",
+        "why retire satelllite",
+        "why retire satelilte",
+    ] {
+        let out = anycontext(home)
+            .args([
+                "session",
+                "search",
+                "--history",
+                "--ranked",
+                "--prompts",
+                query,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = stdout_json(&out.stdout);
+        assert_eq!(v["matched"], 2, "{query}");
+        assert_eq!(v["results"][0]["id"], "target", "{query}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bootstrap_does_not_replace_untracked_recall_skill_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let original = home.join("personal");
+    fs::create_dir_all(&original).unwrap();
+    fs::write(original.join("SKILL.md"), "my local skill").unwrap();
+    let dir = home.join(".codex/skills");
+    fs::create_dir_all(&dir).unwrap();
+    let skill = dir.join("recall-history");
+    std::os::unix::fs::symlink(&original, &skill).unwrap();
+    for _ in 0..2 {
+        let out = anycontext(home)
+            .args([
+                "bootstrap",
+                "--tools",
+                "codex,claude-code",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = stdout_json(&out.stdout);
+        let r = v["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "recall-history")
+            .unwrap();
+        assert_eq!(r["linked"], serde_json::json!(["claude-code"]));
+        assert_eq!(fs::read_link(&skill).unwrap(), original);
+        assert!(
+            home.join(".claude/skills/recall-history/SKILL.md")
+                .is_file()
+        );
+    }
+}
+
+#[test]
+fn bootstrap_keeps_edited_recall_copies_and_store_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let install = || {
+        let out = anycontext(home)
+            .args([
+                "bootstrap",
+                "--tools",
+                "codex,claude-code",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)
+    };
+    install();
+    let edited = home.join(".codex/skills/recall-history/SKILL.md");
+    let shared = home.join(".agents/skills/anycontext/SKILL.md");
+    fs::write(&edited, "local changes").unwrap();
+    fs::write(&shared, "edited store").unwrap();
+    let result = install();
+    let status = |name: &str| {
+        result["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        status("recall-history")["linked"],
+        serde_json::json!(["claude-code"])
+    );
+    assert_eq!(status("anycontext")["status"], "skipped");
+    assert_eq!(fs::read_to_string(edited).unwrap(), "local changes");
+    assert_eq!(fs::read_to_string(shared).unwrap(), "edited store");
+}
+
+#[test]
+fn ranked_prompts_break_ties_with_later_corrections_and_keep_specific_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-demo",
+        "delivery",
+        "Use amber for invoice alerts.",
+        "noted",
+    );
+    let path = home.join(".claude/projects/-demo/delivery.jsonl");
+    let text = fs::read_to_string(&path).unwrap()
+        + r#"{"type":"user","message":{"content":"Use green for invoice alerts."}}"#;
+    fs::write(path, text).unwrap();
+    let first = |query: &str, flags: &[&str]| {
+        let out = anycontext(home)
+            .args([
+                "session", "search", query, "--ranked", "--format", "json", "--hits", "1",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)["results"][0]["matches"][0]["index"]
+            .as_u64()
+            .unwrap()
+    };
+    for flags in [&[][..], &["--prompts"], &["--role", "user"]] {
+        assert_eq!(first("invoice alerts", flags), 2);
+        assert_eq!(first("original invoice alerts", flags), 0);
+        assert_eq!(first("amber invoice alerts", flags), 0);
+    }
+}
+
+#[test]
+fn ranked_cross_thread_updates_respect_topic_dates_and_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let add = |id: &str, date: &str, cwd: &str, text: &str| {
+        let msg = serde_json::json!({
+            "type": "user", "cwd": cwd, "timestamp": format!("{date}T16:00:00Z"),
+            "message": {"content": text}
+        });
+        fs::write(dir.join(format!("{id}.jsonl")), format!("{msg}\n")).unwrap();
+    };
+    let top = |query: &str, flags: &[&str]| {
+        let out = anycontext(home)
+            .args([
+                "session", "search", query, "--ranked", "--format", "json", "--limit", "1",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let report = stdout_json(&out.stdout);
+        assert_eq!(report["truncated"], false);
+        report["results"][0]["id"].as_str().unwrap().to_owned()
+    };
+    add(
+        "original",
+        "2026-01-01",
+        "/demo",
+        "Send invoice alerts by mail.",
+    );
+    add(
+        "update",
+        "2026-01-03",
+        "/demo",
+        "For invoice notifications, use chat for alerts instead.",
+    );
+    for flags in [
+        &[][..],
+        &["--prompts"],
+        &["--role", "user"],
+        &["--hits", "0"],
+    ] {
+        assert_eq!(top("invoice alerts", flags), "update");
+        assert_eq!(top("original invoice alerts", flags), "original");
+        assert_eq!(top("mail invoice alerts", flags), "original");
+    }
+    assert_eq!(
+        top("invoice alerts", &["--until", "2026-01-02"]),
+        "original"
+    );
+    // A thread can start first and contain the most recent decision.
+    let change = fs::read_to_string(dir.join("update.jsonl")).unwrap();
+    add("update", "2025-12-20", "/demo", "Review billing.");
+    let intro = fs::read_to_string(dir.join("update.jsonl")).unwrap();
+    let second = |text: &str| {
+        let next = change.replace(
+            "For invoice notifications, use chat for alerts instead.",
+            text,
+        );
+        fs::write(dir.join("update.jsonl"), format!("{intro}{next}")).unwrap();
+        top("invoice alerts", &["--prompts"])
+    };
+    assert_eq!(second("Correction: send invoice alerts by chat."), "update");
+    assert_eq!(second("Use chat for invoice alerts instead."), "update");
+    assert_eq!(
+        second("I changed my mind. Invoice alerts should use chat."),
+        "update"
+    );
+    assert_eq!(
+        second("Para el próximo envío: invoice alerts van al chat."),
+        "update"
+    );
+    assert_eq!(
+        second("Pricing is final. What about invoice alerts?"),
+        "original"
+    );
+    assert_eq!(
+        second("Maybe test invoice alerts by SMS someday."),
+        "original"
+    );
+    assert_eq!(second("What happened to the invoice alerts?"), "original");
+    fs::write(dir.join("update.jsonl"), change).unwrap();
+    add(
+        "other",
+        "2026-01-04",
+        "/other",
+        "For invoice notifications, use text for alerts instead.",
+    );
+    assert_eq!(top("invoice alerts", &[]), "update");
+    add(
+        "dump",
+        "2026-01-05",
+        "/demo",
+        &format!("invoice alerts {}", "pasted log ".repeat(5000)),
+    );
+    assert_eq!(top("invoice alerts", &[]), "update");
+    assert_eq!(top("invoice alerts", &["--project", "/other"]), "other");
+    for echo in [
+        "Do you recall how we send invoice alerts?",
+        "Recall this, invoice alerts.",
+        "Earlier topic: invoice alerts.",
+        "Invoice alerts",
+        "Remember the invoice alerts",
+        "Do you remember our invoice alerts",
+        "Sujet précédent：invoice alerts",
+        "What did I choose for invoice alerts?",
+    ] {
+        add("asked", "2026-01-06", "/demo", echo);
+        assert_eq!(
+            top("invoice alerts", &["--prompts", "--project", "/demo"]),
+            "update"
+        );
+    }
+    // The same opening word can be a noun in a new instruction.
+    add(
+        "asked",
+        "2026-01-06",
+        "/demo",
+        "Recall notices for invoice alerts now go to legal.",
+    );
+    assert_eq!(
+        top("invoice alerts", &["--prompts", "--project", "/demo"]),
+        "asked"
+    );
+}
+
+#[test]
+fn ranked_search_keeps_the_user_decision_among_assistant_restatements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(
+        home,
+        "-demo",
+        "topic",
+        "I prefer canary for deploys.",
+        "Use canary rollout for production deploys.",
+    );
+    let path = home.join(".claude/projects/-demo/topic.jsonl");
+    let text = fs::read_to_string(&path).unwrap()
+        + &format!("{}\n",r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Canary rollout for production deploys."}]}}"#).repeat(6);
+    fs::write(path, text).unwrap();
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "canary rollout production deploys",
+            "--ranked",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v = stdout_json(&out.stdout);
+    let matches = v["results"][0]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 3);
+    assert!(matches.iter().any(|m| m["role"] == "user"));
 }

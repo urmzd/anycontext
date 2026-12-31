@@ -34,6 +34,12 @@ pub trait SessionAdapter: Send + Sync {
         self.load_session(&meta.id)
     }
 
+    /// Text retrieval can omit encoded media. Preserve message positions so
+    /// a match still points to the same turn in a full session export.
+    fn load_text_from_meta(&self, meta: &SessionMetaIR) -> Result<SessionIR> {
+        self.load_from_meta(meta)
+    }
+
     /// Load the most recent session. Default: first from list_sessions().
     fn latest_session(&self) -> Result<SessionIR> {
         let sessions = self.list_sessions()?;

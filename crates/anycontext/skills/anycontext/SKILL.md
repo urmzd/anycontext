@@ -1,9 +1,12 @@
 ---
 name: anycontext
-description: Bring your context to any AI coding tool with the anycontext CLI. It keeps skills, agents, MCP servers, memories, project guides and past sessions once in ~/.agents and links them into Claude Code, Codex, Copilot, Gemini, Cursor and others. Use for /anycontext migrate, removing a legacy AgentSpec installation, resuming a session across harnesses, or when the user asks for any context on a topic or project (for example, got any context on the billing work?) and past sessions or memories may hold it, when they want to install or share a skill, register an MCP server everywhere, hand a session off to another tool, group skills into profiles and turn them on or off, find out why a skill is missing from a tool, or resolve an integrity warning.
+description: Manage skills, profiles, MCP servers and session handoffs across coding tools with Anycontext. Use for Anycontext commands, /anycontext migrate, AgentSpec removal, skill installation, missing links, integrity warnings and cross-tool resume. For questions about past work or decisions, use recall-history.
 ---
 
 # anycontext
+
+When the answer depends on an earlier conversation, start with `recall-history`.
+If it is unavailable, use the session search commands below.
 
 `anycontext` keeps one canonical copy of your agent resources in `~/.agents/` and
 renders them into explicitly selected AI coding tools. Register a resource once,
@@ -157,9 +160,29 @@ In Bash or Zsh, `eval "$(anycontext session shell)"` enables `<target> resume <i
 `session search` scans transcripts from Claude Code, Codex, GitHub Copilot, and
 Gemini CLI. Filter before you read.
 
+For a topic or a question, start with `--ranked`. The results can match only some query words.
+Read the excerpts and verify the source before inferring a preference or decision.
+For the user's wording, add `--prompts`. This excludes child agents and known context wrappers.
+For answers, leave the role open. Use `--role user` when child agents also matter.
+For decisions buried in long threads, use `--limit 8 --hits 6` and inspect the matched turns.
+If you still lack the original request, repeat the ranked search with `--prompts --limit 16 --hits 2`.
+If results repeat, keep the project name and try a synonym or abbreviation. Keep each `id` with its `first_prompt` and `matches`.
+The scan limit defaults to the larger of 500 and `--limit`. An explicit `--scan` takes priority.
+If `truncated` is true, check the limit and scan budget before reporting a miss.
+Use `--scan all` with ranked queries to include older threads.
+Use `--limit all --hits all` for all matching messages. Narrow the dates before adding `--full`.
+Use `--since all` to omit a lower time bound.
+Use literal search for an exact phrase or an older revision of an archived session.
+
 ```sh
+# When you remember the topic but not the words
+anycontext session search "why did we change the rollout policy" --ranked --limit 8 --hits 6 --format json
+
 # What did I ask about rate limiting, in my own words only?
-anycontext session search "rate limit" --role user
+anycontext session search "rate limit" --prompts
+
+# All prompt text from the last week
+anycontext session search --prompts --since 7d --limit all --hits all --full --format json
 
 # Last week's Copilot work in one repo, as JSON
 anycontext session search --source copilot --project anycontext --since 7d --format json
@@ -174,6 +197,7 @@ anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 
 | Flag | Effect |
 | --- | --- |
+| `--prompts` | root user text, with an optional query. Cannot combine with `--role` |
 | `--role user\|assistant\|system\|tool` | only match messages from these roles (`human` aliases `user`) |
 | `--source claude\|codex\|copilot\|gemini` | restrict to one tool, repeatable |
 | `--project <substr>` | match project name or cwd |
@@ -181,13 +205,15 @@ anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 | `--tool-used <name>` | session called that tool |
 | `--since` / `--until` | `2026-01-31`, RFC 3339, or a relative age like `7d`, `24h` |
 | `--limit` / `--hits` / `--context` | sessions returned, matches per session, excerpt width |
+| `--ranked` | score sessions before applying `--limit`, incompatible with `--regex` |
 | `--regex`, `--case-sensitive`, `--full` | pattern mode, exact case, whole matched messages |
 
-Every JSON result carries an `export_command`, so the follow-up is mechanical:
+List JSON is an array with `tool_slug`. Search JSON uses `results[].tool` and `results[].matches`.
+Each search result contains an `export_command`. Verify the tool and ID before running it.
 
 ```sh
 anycontext session search "flaky test" --role user --format json \
-  | jq -r '.results[0].export_command' | sh
+  | jq -r '.results[0].export_command // empty'
 ```
 
 Other session verbs:
@@ -196,13 +222,19 @@ Other session verbs:
 anycontext session archive                    # Save local JSON snapshots for all four tools
 anycontext session archive codex              # Include compressed Codex transcripts
 anycontext session search --archived "slack" --role user --format json
+anycontext session search --history "rollout policy" --ranked --scan all --format json  # Saved Markdown chats
 anycontext session import claude /path/to/session.json.zst  # Render a brief Markdown handoff
 anycontext session list                    # newest sessions across all sources
-anycontext session list claude --limit 50
+anycontext session list claude --limit all
 anycontext session find                    # interactive fuzzy picker
 anycontext session export claude --last -o handoff.md
+anycontext session export claude --last -o session.json.zst
 anycontext session sync claude codex --last # portable handoff staged for another tool
 ```
+
+For importable JSON, select a `.json` or `.json.zst` output file.
+Both include full tool inputs and outputs. Keep them private.
+Other filenames produce Markdown. With an output file, `--format json` prints a receipt.
 
 ## Usage statistics
 

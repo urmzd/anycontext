@@ -141,11 +141,16 @@ fn main() -> color_eyre::Result<()> {
         .install()?;
     let cli = Cli::parse();
     warn_if_invoked_by_old_name();
-    // Local guidance commands never need to create or migrate the shared store.
+    // Looking up past work must also work from a read-only agent session.
+    // Neither local guidance nor session reads need to initialize the store.
     if !matches!(
         cli.command,
         Some(Command::Project {
             action: ProjectAction::Init { .. } | ProjectAction::Check { .. }
+        }) | Some(Command::Session {
+            action: SessionAction::Search { .. }
+                | SessionAction::List { .. }
+                | SessionAction::Export { .. }
         })
     ) {
         config::ensure_dirs()?;
@@ -321,11 +326,13 @@ fn main() -> color_eyre::Result<()> {
             }
             SessionAction::List {
                 source,
+                source_flag,
                 project,
                 since,
                 until,
                 limit,
             } => {
+                let source = source.or(source_flag);
                 // One named source keeps that adapter's ordering; omitting it
                 // merges every available source, newest first.
                 let mut sessions = match &source {
@@ -334,6 +341,7 @@ fn main() -> color_eyre::Result<()> {
                 };
                 let since = since
                     .as_deref()
+                    .filter(|s| !s.eq_ignore_ascii_case("all"))
                     .map(session::search::parse_time)
                     .transpose()?;
                 let until = until
@@ -387,7 +395,9 @@ fn main() -> color_eyre::Result<()> {
             }
             SessionAction::Search {
                 archived,
+                history,
                 query,
+                prompts,
                 roles,
                 sources,
                 project,
@@ -398,6 +408,7 @@ fn main() -> color_eyre::Result<()> {
                 limit,
                 hits,
                 context,
+                ranked,
                 regex,
                 case_sensitive,
                 full,
@@ -405,6 +416,8 @@ fn main() -> color_eyre::Result<()> {
             } => {
                 let q = session::search::SearchQuery {
                     text: query,
+                    prompts,
+                    ranked,
                     regex,
                     case_sensitive,
                     sources,
@@ -417,6 +430,7 @@ fn main() -> color_eyre::Result<()> {
                     tool_used,
                     since: since
                         .as_deref()
+                        .filter(|s| !s.eq_ignore_ascii_case("all"))
                         .map(session::search::parse_time)
                         .transpose()?,
                     until: until
@@ -427,35 +441,55 @@ fn main() -> color_eyre::Result<()> {
                     hits_per_session: hits,
                     context,
                     full,
-                    scan,
+                    scan: scan.unwrap_or_else(|| limit.max(500)),
                 };
-                let report = session::search::search(&q, archived)?;
+                use session::search::Corpus;
+                let corpus = if history {
+                    Corpus::History
+                } else if archived {
+                    Corpus::Archive
+                } else {
+                    Corpus::Live
+                };
+                let report = session::search::search(&q, corpus)?;
                 session::search::print_report(&report, cli.format == OutputFormat::Json)?;
             }
             SessionAction::Export {
                 archived,
+                history,
                 source,
                 id,
                 last,
                 output,
             } => {
-                let adapter = session::get_adapter(&source)?;
-                let sess = if archived {
-                    session::archive::load(adapter.tool_slug(), id.as_deref().unwrap_or_default())?
-                } else if last {
-                    adapter.latest_session()?
-                } else if let Some(id) = id {
-                    adapter.load_session(&id)?
+                let sess = if history {
+                    session::history::export(&source, id.as_deref().unwrap_or_default())?
                 } else {
-                    return Err(error::AppError::Other(
-                        "Provide a session ID or use --last".into(),
-                    )
-                    .into());
+                    let adapter = session::get_adapter(&source)?;
+                    if archived {
+                        session::archive::load(
+                            adapter.tool_slug(),
+                            id.as_deref().unwrap_or_default(),
+                        )?
+                    } else if last {
+                        adapter.latest_session()?
+                    } else if let Some(id) = id {
+                        adapter.load_session(&id)?
+                    } else {
+                        return Err(error::AppError::Other(
+                            "Provide a session ID or use --last".into(),
+                        )
+                        .into());
+                    }
                 };
-                let markdown = session::render::render_markdown(&sess);
+                let markdown = || session::render::render_markdown(&sess);
                 let json = cli.format == OutputFormat::Json;
                 if let Some(path) = output {
-                    std::fs::write(&path, &markdown)?;
+                    if path.ends_with(".json") || path.ends_with(".json.zst") {
+                        session::archive::export_json(std::path::Path::new(&path), &sess)?;
+                    } else {
+                        std::fs::write(&path, markdown())?;
+                    }
                     if json {
                         println!(
                             "{}",
@@ -474,11 +508,11 @@ fn main() -> color_eyre::Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "id": sess.id,
                             "source": source,
-                            "markdown": markdown,
+                            "markdown": markdown(),
                         }))?
                     );
                 } else {
-                    print!("{markdown}");
+                    print!("{}", markdown());
                 }
             }
             SessionAction::Sync {

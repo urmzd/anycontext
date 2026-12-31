@@ -56,7 +56,7 @@
 - **Integrity verification.** Checksums tell ordinary change from real drift. `sync` follows edits to files you own and store updates, and refreshes tool copies that are only out of date. Only a missing resource, a changed git or local resource, or a tool copy edited in place is reported.
 - **Profiles.** Group skills and agents by the kind of work they serve and turn a group off. Its links leave every tool, so the tool stops listing those skills in every session. The store keeps them, and turning the profile on restores the same links.
 - **Usage.** `usage` reads every tool's transcripts and reports tokens and estimated cost split by tool, model, effort, project, and day, plus how often each skill, subagent, MCP server, tool, and slash command was called, next to the managed inventory and the skills no session used.
-- **Sessions.** List, search, fuzzy-find, and export AI coding sessions (Claude, Codex, Copilot, Gemini) as markdown, plus cross-tool sync/import of portable handoffs. `session search` filters by text, role (`--role user` finds what you actually asked), project, files touched, tool used, and date, in human or JSON output. Copilot exports are enriched with summary, repo, branch, files touched, checkpoints, and references.
+- **Sessions.** List, search, fuzzy-find, and export AI coding sessions (Claude, Codex, Copilot, Gemini) as Markdown or JSON, plus cross-tool sync/import of portable handoffs. `session search` filters by text, role (`--prompts` skips child agents), project, files touched, tool used, and date, in human or JSON output. Copilot exports are enriched with summary, repo, branch, files touched, checkpoints, and references.
 - **Fleets.** Manage multi-agent fleets through a backend interface: a no-tmux store backend for portable orchestration state, and a native tmux backend compatible with the `orchestrate-agents` fleet helper.
 - **Worktrees.** Create, list, and remove per-repo git worktrees under `<repo>/.worktrees/` without switching the primary checkout.
 - **MCP server management.** Register a server once and have it appear natively in all 9 MCP-capable tools, whatever dialect each speaks: `mcpServers` JSON (Claude Code, Gemini CLI, Cursor, GitHub Copilot, Windsurf, Cline), Amp's `amp.mcpServers` key, Codex's `[mcp_servers.<name>]` TOML tables, and OpenCode's `mcp` key. `mcp adopt` pulls tool-native servers into the canonical store; `mcp doctor` shows every target, path, and dialect.
@@ -116,7 +116,57 @@ anycontext manage add owner/repo --all-tools
 
 # Find the session where you asked about rate limiting
 anycontext session search "rate limit" --role user --since 7d
+anycontext session search "why did we change the rollout policy" --ranked
 ```
+
+## Find a past decision
+
+Run `anycontext bootstrap` and open a fresh chat in your coding tool.
+Ask “Do you remember why we changed the rollout policy?” or “What happened here?”
+The [recall-history skill](crates/anycontext/skills/recall-history/SKILL.md) tells the agent to check local sessions,
+look for later corrections and cite the original turn. Each tool decides when to load a skill.
+If the tool skips history requests, add the [tested recall rule](benchmarks/README.md#host-instructions) to its instructions.
+You can also run the search directly.
+
+Use `session search --ranked` when you remember the topic but cannot recall the exact phrase.
+It scores partial matches using word rarity, proximity and nearby replies.
+It searches local transcripts without a database, model download or persistent index.
+When similar threads in the same project disagree, ranking can favor a later user correction.
+Include "original" to ask for the earlier choice. Check both turns before relying on a change.
+Use `--prompts` for user text in root sessions. It skips known context and tool wrappers.
+Use `--role user` to include user messages in agent threads.
+Read the matched passage before treating it as a decision.
+Ranked search skips inline image and document bytes in live Claude tool results.
+The text, media types and message positions remain available. Literal search and exports preserve the payloads.
+
+Search checks up to 500 transcripts by default. A larger `--limit` raises this default to the same number.
+An explicit `--scan` always wins. Use `--scan all` for a ranked search across all eligible transcripts.
+Literal search stops when it fills the requested result count.
+To collect every prompt, use `session search --prompts --limit all --hits all --full --format json`.
+Narrow the dates or project first if the output is large.
+With `--archived`, it keeps the newest snapshot when revision records prove a common origin.
+Literal search still includes older versions. See the [retrieval benchmarks](benchmarks/README.md).
+
+For older chats saved as Markdown, run a separate search.
+
+```sh
+anycontext session search --history "rollout policy" --ranked --scan all --format json
+```
+
+This reads local exports in `~/.agents/sessions/history/` under `claude-code`, `codex`, `claude-code-cloud`, `claude-ai` and `chatgpt`.
+Each file needs a title, creation date, conversation ID and timestamped speaker headings.
+Times without offsets use local time unless the export specifies UTC.
+Search skips raw folders, indexes and symlinks. It combines identical copies from the same source.
+Check the source before using the returned `export_command` to read a specific document.
+Saved chats are read-only and cannot launch a live session.
+
+The CLI accepts `sessions` as an alias for `session`.
+In JSON, `session list` returns an array with `tool_slug`. Search returns an object with `results[].tool`.
+Check `truncated` before treating missing results as evidence.
+
+The output filename determines the export format. Use `-o session.json` or `-o session.json.zst` for a private, importable transcript.
+These files can include full tool inputs and outputs. Review them before sharing.
+Other filenames produce Markdown. With `-o`, `--format json` prints a receipt on stdout.
 
 ## Resume a session in another tool
 
@@ -211,14 +261,15 @@ anycontext session search --archived "slack" --role user --format json
 anycontext session import claude /path/to/session.json.zst  # Render a brief Markdown handoff
 anycontext session find                       # Fuzzy-find a session across sources
 anycontext session list                       # Newest sessions across every source
-anycontext session list claude --limit 50     # List sessions for one source (claude, codex, copilot, gemini)
-anycontext session search "rate limit" --role user      # Find what you actually asked, not the restatement
+anycontext session list claude --limit all    # List every Claude session
+anycontext session search "rate limit" --prompts        # Find your own prompts
 anycontext session search --source copilot --project anycontext --since 7d --format json
 anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 anycontext session search --tool-used Bash --file src/mcp/mod.rs
 anycontext session export copilot --last      # Export most recent session (Copilot is enriched)
 anycontext session export claude <id>         # Export a specific session
-anycontext session export claude --last -o f.md  # Write export to file
+anycontext session export claude --last -o f.md  # Markdown handoff
+anycontext session export claude --last -o f.json.zst  # Compressed session for import
 anycontext session policy                     # Show what context may be routed or synced
 anycontext session sync claude codex --last   # Stage brief allowed context as a handoff for a target tool
 anycontext session sync claude codex --last --context full  # Stage the explicit full transcript
@@ -367,11 +418,12 @@ anycontext ships its own usage skills, compiled into the binary and sourced from
 
 | Skill | Teaches |
 | --- | --- |
+| [`recall-history`](crates/anycontext/skills/recall-history/SKILL.md) | how to recover earlier decisions, requests, preferences and unfinished work |
 | [`anycontext`](crates/anycontext/skills/anycontext/SKILL.md) | when and how to drive the CLI |
 | [`resource-conventions`](crates/anycontext/skills/resource-conventions/SKILL.md) | where every resource lives and what format it uses |
 
 ```sh
-anycontext bootstrap              # write both into ~/.agents/skills and link them everywhere
+anycontext bootstrap              # install all three skills for detected tools
 anycontext bootstrap --tools claude-code,codex
 ```
 

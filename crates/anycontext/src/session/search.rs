@@ -6,7 +6,12 @@
 //! scanned message by message. Role filters make the common case — "find my own
 //! prompt, not the assistant's restatement of it" — a single flag.
 
+mod ranked;
+use ranked::{Evidence, Ranker};
+use std::borrow::Cow;
+use std::io::Read;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rayon::prelude::*;
@@ -15,9 +20,15 @@ use serde::Serialize;
 
 use crate::error::{AppError, Result};
 
-use super::adapters;
-use super::discover;
 use super::ir::{ContentBlockIR, MessageIR, RoleIR, SessionIR, SessionMetaIR};
+use super::{adapters, discover, history};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Corpus {
+    Live,
+    Archive,
+    History,
+}
 
 /// Everything the user asked for, resolved from CLI flags.
 #[derive(Debug, Clone)]
@@ -25,6 +36,8 @@ pub struct SearchQuery {
     /// Text to look for. `None` lists sessions matching the metadata filters.
     pub text: Option<String>,
     pub regex: bool,
+    pub ranked: bool,
+    pub prompts: bool,
     pub case_sensitive: bool,
     /// Tool slugs to search, empty means all available.
     pub sources: Vec<String>,
@@ -55,6 +68,8 @@ impl Default for SearchQuery {
         Self {
             text: None,
             regex: false,
+            ranked: false,
+            prompts: false,
             case_sensitive: false,
             sources: Vec::new(),
             roles: Vec::new(),
@@ -93,6 +108,8 @@ pub struct SearchResult {
     pub lineage: super::ir::Lineage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<std::path::PathBuf>,
     pub tool: String,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,14 +237,17 @@ impl Matcher {
 ///
 /// Holds every ASCII word (letters, digits, `_`, at least 3 long) of a literal
 /// query. A transcript can only match if each word appears somewhere in its
-/// file, because JSON encoders write those characters unescaped. Words with
-/// other characters are left out, since JSON may escape them. Regex queries
-/// get no prefilter: their literals cannot be pulled out safely.
+/// file or JSON escapes hide a possible match. Regex and ranked queries skip
+/// the prefilter because they do not require all the literal words.
 struct Prefilter(Vec<regex::bytes::Regex>);
 
 impl Prefilter {
     fn build(q: &SearchQuery) -> Self {
-        let Some(text) = q.text.as_deref().filter(|t| !t.is_empty() && !q.regex) else {
+        let Some(text) = q
+            .text
+            .as_deref()
+            .filter(|t| !t.is_empty() && !q.regex && !q.ranked)
+        else {
             return Self(Vec::new());
         };
         let mut words: Vec<&str> = text
@@ -254,10 +274,37 @@ impl Prefilter {
         if self.0.is_empty() || path.is_some_and(|p| p.extension().is_some_and(|e| e == "zst")) {
             return true;
         }
-        let Some(bytes) = path.and_then(|p| std::fs::read(p).ok()) else {
+        let Some(mut file) = path.and_then(|p| std::fs::File::open(p).ok()) else {
             return true;
         };
-        self.0.iter().all(|re| re.is_match(&bytes))
+        // A single transcript may be several gigabytes. Keep enough overlap
+        // for a Unicode case-folded word or an escape across the read boundary.
+        const WINDOW: usize = 64 * 1024;
+        let longest = self.0.iter().map(|r| r.as_str().len()).max().unwrap_or(0);
+        let overlap = longest.saturating_mul(4).max(6);
+        if overlap >= WINDOW {
+            return true;
+        }
+        static ESCAPED: LazyLock<regex::bytes::Regex> =
+            LazyLock::new(|| regex::bytes::Regex::new(r"\\u[0-9A-Fa-f]{4}").unwrap());
+        let mut needed: Vec<_> = self.0.iter().collect();
+        let mut bytes = vec![0; WINDOW + overlap];
+        let mut carry = 0;
+        loop {
+            let n = match file.read(&mut bytes[carry..]) {
+                Ok(0) => return false,
+                Ok(n) => n,
+                Err(_) => return true,
+            };
+            let used = carry + n;
+            let chunk = &bytes[..used];
+            needed.retain(|r| !r.is_match(chunk));
+            if needed.is_empty() || ESCAPED.is_match(chunk) {
+                return true;
+            }
+            carry = overlap.min(used);
+            bytes.copy_within(used - carry..used, 0);
+        }
     }
 }
 
@@ -269,7 +316,7 @@ enum Scan {
     Unreadable,
     /// Parsed, but did not satisfy the query.
     Miss,
-    Hit(Box<SearchResult>),
+    Hit(Box<SearchResult>, Option<Evidence>),
 }
 
 fn scan_one(
@@ -277,23 +324,31 @@ fn scan_one(
     q: &SearchQuery,
     matcher: &Matcher,
     pre: &Prefilter,
-    archived: bool,
+    ranker: Option<&Ranker>,
+    corpus: Corpus,
 ) -> Scan {
     if !pre.may_match(meta.source_path.as_deref()) {
         return Scan::Prefiltered;
     }
-    let Some(adapter) = adapters::adapter_for_tool(&meta.tool_slug) else {
-        return Scan::Unreadable;
-    };
-    // A transcript that fails to parse is skipped, not fatal — one corrupt
-    // file must not sink a search across every tool.
-    let loaded = if archived {
-        let Some(path) = meta.source_path.as_deref() else {
-            return Scan::Unreadable;
-        };
-        super::archive::read_json(path)
-    } else {
-        adapter.load_from_meta(meta)
+    // A corrupt transcript should not prevent searching other sessions.
+    let loaded = match corpus {
+        Corpus::History => history::load(meta),
+        Corpus::Archive => {
+            let Some(path) = meta.source_path.as_deref() else {
+                return Scan::Unreadable;
+            };
+            super::archive::read_json(path)
+        }
+        Corpus::Live => {
+            let Some(adapter) = adapters::adapter_for_tool(&meta.tool_slug) else {
+                return Scan::Unreadable;
+            };
+            if q.ranked || q.prompts || q.roles == [RoleIR::User] {
+                adapter.load_text_from_meta(meta)
+            } else {
+                adapter.load_from_meta(meta)
+            }
+        }
     };
     let Ok(session) = loaded else {
         return Scan::Unreadable;
@@ -320,28 +375,32 @@ fn scan_one(
 
     // Per-message hits are only meaningful for a text query; --file and
     // --tool-used qualify the session as a whole.
-    let all: Vec<MessageMatch> = if matcher.is_noop() {
-        Vec::new()
-    } else {
-        session
-            .messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| match_message(i, m, matcher, q))
-            .collect()
-    };
-    if all.is_empty() && !matcher.is_noop() {
+    let mut shown = Vec::new();
+    let evidence = ranker.map(|r| r.collect(&session, q));
+    let mut count = 0;
+    if let Some(e) = &evidence {
+        count = e.len();
+    } else if q.prompts || !matcher.is_noop() {
+        for (i, m) in session.messages.iter().enumerate() {
+            if let Some(hit) = match_message(i, m, matcher, q) {
+                count += 1;
+                if shown.len() < q.hits_per_session {
+                    shown.push(hit);
+                }
+            }
+        }
+    }
+    if count == 0 && (q.prompts || !matcher.is_noop()) {
         return Scan::Miss;
     }
-
-    let count = all.len();
-    let shown = all.into_iter().take(q.hits_per_session).collect();
     let mut result = to_result(&session, shown, count);
-    if archived {
+    if corpus == Corpus::History {
+        result.history = meta.source_path.clone();
+    } else if corpus == Corpus::Archive {
         result.archive = meta.source_path.clone();
         result.tool = meta.tool_slug.clone();
     }
-    Scan::Hit(Box::new(result))
+    Scan::Hit(Box::new(result), evidence)
 }
 
 fn contains_ci(haystack: Option<&str>, needle: &str) -> bool {
@@ -350,6 +409,9 @@ fn contains_ci(haystack: Option<&str>, needle: &str) -> bool {
 
 /// Metadata-only filters, applied before any session is opened.
 fn passes_meta(meta: &SessionMetaIR, q: &SearchQuery) -> bool {
+    if q.prompts && meta.lineage.is_child() {
+        return false;
+    }
     if !q.sources.is_empty() && !q.sources.iter().any(|s| slug_matches(s, &meta.tool_slug)) {
         return false;
     }
@@ -382,7 +444,14 @@ fn slug_matches(requested: &str, slug: &str) -> bool {
 /// runs against this same collapsed form, so the match offset always lines up
 /// with the window that gets cut.
 fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// Cut a window of `width` characters centred on a match at byte offset `at`
@@ -391,34 +460,82 @@ fn excerpt(collapsed: &str, at: usize, width: usize, full: bool) -> String {
     if full {
         return collapsed.to_string();
     }
-    let chars: Vec<char> = collapsed.chars().collect();
-    if chars.len() <= width {
-        return collapsed.to_string();
+    if width >= collapsed.len() {
+        return collapsed.to_owned();
     }
-    let center = collapsed[..at.min(collapsed.len())].chars().count();
-    let start = center.saturating_sub(width / 4);
-    let end = (start + width).min(chars.len());
-    let start = end.saturating_sub(width);
+    // Walk only the visible window, even for megabyte tool outputs.
+    let mut start = collapsed[..at]
+        .char_indices()
+        .rev()
+        .take(width / 4)
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = collapsed[start..]
+        .char_indices()
+        .nth(width)
+        .map_or(collapsed.len(), |(i, _)| start + i);
+    if end == collapsed.len() {
+        start = collapsed
+            .char_indices()
+            .rev()
+            .take(width)
+            .last()
+            .map_or(end, |(i, _)| i);
+    }
     let mut out = String::new();
     if start > 0 {
         out.push('…');
     }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
+    out.push_str(&collapsed[start..end]);
+    if end < collapsed.len() {
         out.push('…');
     }
     out
 }
 
 /// Searchable text for one content block, plus its kind and tool name.
-fn block_text(block: &ContentBlockIR) -> (&'static str, Option<String>, String) {
+fn block_text(block: &ContentBlockIR) -> (&'static str, Option<String>, Cow<'_, str>) {
     match block {
-        ContentBlockIR::Text { text } => ("text", None, text.clone()),
-        ContentBlockIR::ToolUse { name, input, .. } => {
-            ("tool_use", Some(name.clone()), format!("{name} {input}"))
+        ContentBlockIR::Text { text } => ("text", None, Cow::Borrowed(text)),
+        ContentBlockIR::ToolUse { name, input, .. } => (
+            "tool_use",
+            Some(name.clone()),
+            Cow::Owned(format!("{name} {input}")),
+        ),
+        ContentBlockIR::ToolResult { content, .. } => ("tool_result", None, Cow::Borrowed(content)),
+        ContentBlockIR::Unknown { raw } => ("unknown", None, Cow::Owned(raw.to_string())),
+    }
+}
+
+impl SearchQuery {
+    fn accepts(&self, msg: &MessageIR) -> bool {
+        if self.prompts {
+            return msg.role == RoleIR::User;
         }
-        ContentBlockIR::ToolResult { content, .. } => ("tool_result", None, content.clone()),
-        ContentBlockIR::Unknown { raw } => ("unknown", None, raw.to_string()),
+        self.roles.is_empty() || self.roles.contains(&msg.role)
+    }
+
+    fn accepts_block(&self, block: &ContentBlockIR) -> bool {
+        if !self.prompts {
+            return true;
+        }
+        let ContentBlockIR::Text { text } = block else {
+            return false;
+        };
+        let text = text.trim_start();
+        ![
+            "# AGENTS.md",
+            "<environment_context>",
+            "<system-reminder>",
+            "<artifact-content-authored-by-others/>",
+            "<command-name>",
+            "<local-command-",
+            "[external_agent_tool_",
+            "This session is being continued from a previous conversation",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+            && !text.contains("<bash-input>")
     }
 }
 
@@ -428,10 +545,10 @@ fn match_message(
     matcher: &Matcher,
     q: &SearchQuery,
 ) -> Option<MessageMatch> {
-    if !q.roles.is_empty() && !q.roles.contains(&msg.role) {
+    if !q.accepts(msg) {
         return None;
     }
-    for block in &msg.content {
+    for block in msg.content.iter().filter(|b| q.accepts_block(b)) {
         let (kind, tool, text) = block_text(block);
         let text = collapse(&text);
         if text.is_empty() {
@@ -465,6 +582,7 @@ fn to_result(session: &SessionIR, matches: Vec<MessageMatch>, match_count: usize
     SearchResult {
         lineage: session.lineage.clone(),
         archive: None,
+        history: None,
         tool: session.tool_slug.clone(),
         id: session.id.clone(),
         project: session.project.clone(),
@@ -486,28 +604,31 @@ fn to_result(session: &SessionIR, matches: Vec<MessageMatch>, match_count: usize
     }
 }
 
-/// Run the search. Sessions are visited newest first, so `--limit` returns the
-/// most recent matches rather than an arbitrary slice.
-pub fn search(q: &SearchQuery, archived: bool) -> Result<SearchReport> {
-    search_scoped(q, archived, |_| true)
+/// Visit sessions newest first. Ranked searches apply the result limit after scoring.
+pub fn search(q: &SearchQuery, corpus: Corpus) -> Result<SearchReport> {
+    search_scoped(q, corpus, |_| true)
 }
 
 /// Apply an additional metadata boundary before opening matching transcripts.
 pub fn search_scoped(
     q: &SearchQuery,
-    archived: bool,
+    corpus: Corpus,
     include: impl Fn(&SessionMetaIR) -> bool,
 ) -> Result<SearchReport> {
+    let ranker = Ranker::build(q)?;
     let matcher = Matcher::build(q)?;
-    let sources: Vec<String> = (if archived {
-        adapters::all_session_adapters()
-    } else {
-        adapters::available_session_adapters()
-    })
-    .iter()
-    .map(|a| a.tool_slug().to_string())
-    .filter(|slug| q.sources.is_empty() || q.sources.iter().any(|s| slug_matches(s, slug)))
-    .collect();
+    let mut sources: Vec<String> = match corpus {
+        Corpus::History => history::sources(),
+        Corpus::Live | Corpus::Archive => {
+            let tools = if corpus == Corpus::Archive {
+                adapters::all_session_adapters()
+            } else {
+                adapters::available_session_adapters()
+            };
+            tools.iter().map(|a| a.tool_slug().to_string()).collect()
+        }
+    };
+    sources.retain(|slug| q.sources.is_empty() || q.sources.iter().any(|s| slug_matches(s, slug)));
 
     if !q.sources.is_empty() && sources.is_empty() {
         return Err(AppError::Other(format!(
@@ -516,14 +637,35 @@ pub fn search_scoped(
         )));
     }
 
-    let candidates: Vec<SessionMetaIR> = (if archived {
-        super::archive::list()?
-    } else {
-        discover::discover_all_sessions()?
-    })
+    let mut candidates: Vec<SessionMetaIR> = match corpus {
+        Corpus::Archive => super::archive::list()?,
+        Corpus::History => history::list(&sources),
+        Corpus::Live => discover::discover_where(|slug| sources.iter().any(|s| s == slug))?,
+    }
     .into_iter()
     .filter(|m| passes_meta(m, q) && include(m))
     .collect();
+
+    if corpus == Corpus::Archive && q.ranked {
+        // Repeated snapshots should not drown out independent evidence.
+        // Keep ambiguous revisions and unrelated files with a shared ID.
+        candidates.sort_by(|a, b| (&a.tool_slug, &a.id).cmp(&(&b.tool_slug, &b.id)));
+        let mut stale = std::collections::HashSet::new();
+        for rows in candidates.chunk_by(|a, b| a.tool_slug == b.tool_slug && a.id == b.id) {
+            if rows.len() > 1
+                && let Some(newest) = super::archive::newest_revision(rows)
+            {
+                stale.extend(
+                    rows.iter()
+                        .filter_map(|m| m.source_path.as_ref())
+                        .filter(|path| path.as_path() != newest)
+                        .cloned(),
+                );
+            }
+        }
+        candidates.retain(|m| m.source_path.as_ref().is_none_or(|p| !stale.contains(p)));
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.started_at));
+    }
 
     // Roles narrow which messages a query may match. Without a query there is
     // nothing to narrow, and reporting every message of that role would bury
@@ -537,21 +679,28 @@ pub fn search_scoped(
     // Metadata-only filters can be answered without opening anything, but the
     // moment a text, file, or tool filter is present the transcript has to be
     // read.
-    let needs_load = !matcher.is_noop() || q.file.is_some() || q.tool_used.is_some();
+    let needs_load = q.prompts || !matcher.is_noop() || q.file.is_some() || q.tool_used.is_some();
 
     let mut results = Vec::new();
     let mut scanned = 0usize;
     let mut prefiltered = 0usize;
     let mut truncated = false;
 
-    if !needs_load {
+    if q.limit == 0 || (needs_load && q.scan == 0) {
+        truncated = !candidates.is_empty();
+    } else if !needs_load {
         truncated = candidates.len() > q.limit;
         results = candidates
             .iter()
             .take(q.limit)
             .map(|meta| SearchResult {
                 lineage: meta.lineage.clone(),
-                archive: archived.then(|| meta.source_path.clone()).flatten(),
+                archive: (corpus == Corpus::Archive)
+                    .then(|| meta.source_path.clone())
+                    .flatten(),
+                history: (corpus == Corpus::History)
+                    .then(|| meta.source_path.clone())
+                    .flatten(),
                 tool: meta.tool_slug.clone(),
                 id: meta.id.clone(),
                 project: meta.project.clone(),
@@ -570,36 +719,57 @@ pub fn search_scoped(
             .collect();
     } else {
         let pre = Prefilter::build(q);
+        let mut ranked = Vec::new();
         // Scan in parallel chunks, then fold each chunk in candidate order.
-        // Order keeps results newest first, and chunking lets --limit and
-        // --scan stop the search without reading everything. Work done past
-        // the stopping point inside the last chunk is discarded.
+        // Never schedule more parses than the remaining scan budget.
+        // Prefiltered and unreadable files leave room for another batch.
         let chunk = (rayon::current_num_threads() * 4).max(16);
-        'outer: for (ci, group) in candidates.chunks(chunk).enumerate() {
+        let mut offset = 0;
+        'outer: while offset < candidates.len() {
+            let size = chunk.min(q.scan - scanned).min(candidates.len() - offset);
+            let group = &candidates[offset..offset + size];
             let outcomes: Vec<Scan> = group
                 .par_iter()
-                .map(|meta| scan_one(meta, q, &matcher, &pre, archived))
+                .map(|meta| scan_one(meta, q, &matcher, &pre, ranker.as_ref(), corpus))
                 .collect();
-            for (i, outcome) in outcomes.into_iter().enumerate() {
+            for outcome in outcomes {
+                offset += 1;
                 match outcome {
                     Scan::Prefiltered => prefiltered += 1,
                     Scan::Unreadable => {}
                     Scan::Miss => scanned += 1,
-                    Scan::Hit(r) => {
+                    Scan::Hit(r, evidence) => {
                         scanned += 1;
-                        results.push(*r);
+                        if let Some(e) = evidence {
+                            ranked.push((*r, e));
+                        } else {
+                            results.push(*r);
+                        }
                     }
                 }
                 if results.len() >= q.limit || scanned >= q.scan {
                     // Stopped with candidates left over.
-                    truncated = ci * chunk + i + 1 < candidates.len();
+                    truncated = offset < candidates.len();
                     break 'outer;
                 }
             }
         }
+        if let Some(ranker) = ranker {
+            results = ranker.finish(ranked, scanned, q);
+        }
     }
 
-    if archived {
+    if corpus == Corpus::History {
+        for result in &mut results {
+            if let Some(path) = &result.history {
+                result.export_command = format!(
+                    "anycontext session export {} {} --history",
+                    result.tool,
+                    history::key(path)
+                );
+            }
+        }
+    } else if corpus == Corpus::Archive {
         for result in &mut results {
             if let Some(key) = result
                 .archive
@@ -782,7 +952,7 @@ mod tests {
             roles: vec![RoleIR::User],
             ..Default::default()
         };
-        let err = search(&q, false).unwrap_err().to_string();
+        let err = search(&q, Corpus::Live).unwrap_err().to_string();
         assert!(err.contains("--role narrows"), "got: {err}");
     }
 
@@ -886,6 +1056,24 @@ limit again"}"#,
             !pre.may_match(Some(&no)),
             "missing word 'rate' must rule the file out"
         );
+    }
+
+    #[test]
+    fn prefilter_keeps_boundary_matches_and_escaped_letters() {
+        let pre = Prefilter::build(&SearchQuery {
+            text: Some("alpha cobalt".into()),
+            ..Default::default()
+        });
+        let mut body = "alpha ".to_owned();
+        body.push_str(&" ".repeat(64 * 1024 + 16));
+        body.push_str("cobalt");
+        assert!(pre.may_match(Some(&tmp("split.jsonl", &body))));
+        assert!(pre.may_match(Some(&tmp(
+            "escape.jsonl",
+            r#"{"text":"alpha cob\u0061lt"}"#
+        ))));
+        body.push_str(&" ".repeat(130_000));
+        assert!(!pre.may_match(Some(&tmp("missing.jsonl", &body.replace("alpha", "omega")))));
     }
 
     #[test]

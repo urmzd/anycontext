@@ -105,6 +105,7 @@ pub enum Command {
         path: Option<Vec<String>>,
     },
     /// Manage AI coding sessions
+    #[command(alias = "sessions")]
     Session {
         #[command(subcommand)]
         action: SessionAction,
@@ -214,7 +215,7 @@ with `enabled: false` there starts off on every machine. `profile on` and
     },
     /// Install anycontext's own usage skills so AI tools know how to drive it
     #[command(long_about = "\
-Write the skills bundled in this binary (anycontext, resource-conventions)
+Write the bundled skills (anycontext, recall-history, resource-conventions)
 into ~/.agents/skills/ and link them into every installed AI tool, so the agents
 on this machine can discover and drive anycontext without being told how.
 
@@ -816,6 +817,16 @@ pub enum PlansAction {
     List,
 }
 
+fn session_bound(value: &str) -> Result<usize, String> {
+    if value.eq_ignore_ascii_case("all") {
+        Ok(usize::MAX)
+    } else {
+        value
+            .parse()
+            .map_err(|_| "expected a non-negative integer or all".to_string())
+    }
+}
+
 #[derive(Subcommand)]
 pub enum SessionAction {
     /// Print Bash and Zsh functions for <harness> resume <id>
@@ -841,19 +852,22 @@ pub enum SessionAction {
     Policy,
     /// List recent sessions, newest first, across one source or all of them
     List {
-        /// Source to list (claude, codex, copilot, gemini); omit for every source
+        /// Source to list (claude, codex, copilot, gemini). Omit for all sources
         source: Option<String>,
+        /// Same source flag as session search
+        #[arg(long = "source", conflicts_with = "source", value_name = "TOOL")]
+        source_flag: Option<String>,
         /// Only sessions whose project or cwd contains this text
         #[arg(long)]
         project: Option<String>,
-        /// Only sessions started at or after this time (YYYY-MM-DD, RFC 3339, or 7d/24h)
+        /// Start date, relative age or all (YYYY-MM-DD, RFC 3339, 7d, 24h)
         #[arg(long)]
         since: Option<String>,
         /// Only sessions started at or before this time
         #[arg(long)]
         until: Option<String>,
-        /// Maximum sessions to return
-        #[arg(long, default_value = "20")]
+        /// Maximum sessions to return, or all
+        #[arg(long, default_value = "20", value_parser = session_bound)]
         limit: usize,
     },
     /// Search session transcripts by text, role, project, files, or date
@@ -865,11 +879,17 @@ Metadata filters (--source, --project, --since, --until) are applied before any
 transcript is opened, so narrowing by date or project is cheap. Text, role,
 file, and tool filters then scan the surviving transcripts message by message.
 
---role user is the flag for \"find what I actually asked\", as opposed to the
-assistant restating it. Each JSON result carries an export_command that prints
-the full session.
+Use --prompts for your requests in root sessions. Use --role user to include
+child agent requests. List JSON is an array with tool_slug. Search JSON contains
+results with tool, matches and export_command.
+
+Use --ranked for a question or words in any order. It accepts partial matches
+and ranks the scanned sessions before applying --limit. Check the excerpts.
+Use --scan all for older sessions. With --history, search local Markdown exports.
+For every prompt, set both --limit all and --hits all. This can produce large output.
 
 Examples:
+  anycontext session search \"why did we change the rollout policy\" --ranked
   anycontext session search \"rate limit\" --role user
   anycontext session search --source copilot --project anycontext --since 7d --format json
   anycontext session search \"cargo\\s+build\" --regex --hits 10 --context 400
@@ -878,8 +898,14 @@ Examples:
         /// Search local JSON snapshots instead of live vendor files
         #[arg(long)]
         archived: bool,
+        /// Search saved Markdown conversations under ~/.agents/sessions/history
+        #[arg(long, conflicts_with = "archived")]
+        history: bool,
         /// Text to look for; omit to list sessions matching the metadata filters
         query: Option<String>,
+        /// Search user text in root sessions, excluding known context and tool wrappers
+        #[arg(long, conflicts_with = "roles")]
+        prompts: bool,
         /// Narrow which messages the query may match (user, assistant, system, tool)
         #[arg(long = "role", value_delimiter = ',', requires = "query")]
         roles: Vec<String>,
@@ -895,21 +921,24 @@ Examples:
         /// Only sessions that called this tool
         #[arg(long = "tool-used")]
         tool_used: Option<String>,
-        /// Only sessions started at or after this time (YYYY-MM-DD, RFC 3339, or 7d/24h)
+        /// Start date, relative age or all (YYYY-MM-DD, RFC 3339, 7d, 24h)
         #[arg(long)]
         since: Option<String>,
         /// Only sessions started at or before this time
         #[arg(long)]
         until: Option<String>,
-        /// Maximum sessions to return
-        #[arg(long, default_value = "20")]
+        /// Maximum sessions to return, or all
+        #[arg(long, default_value = "20", value_parser = session_bound)]
         limit: usize,
-        /// Maximum matches reported per session
-        #[arg(long, default_value = "3")]
+        /// Maximum matches per session, or all
+        #[arg(long, default_value = "3", value_parser = session_bound)]
         hits: usize,
         /// Excerpt width in characters around each match
         #[arg(long, default_value = "160")]
         context: usize,
+        /// Rank by term rarity, phrase and proximity across the scan window
+        #[arg(long, requires = "query", conflicts_with = "regex")]
+        ranked: bool,
         /// Treat the query as a regular expression
         #[arg(long)]
         regex: bool,
@@ -919,9 +948,9 @@ Examples:
         /// Return whole matched messages instead of excerpts
         #[arg(long)]
         full: bool,
-        /// Ceiling on how many transcripts are opened
-        #[arg(long, default_value = "500")]
-        scan: usize,
+        /// Transcript ceiling or all. Defaults to the greater of 500 and --limit
+        #[arg(long, value_parser = session_bound)]
+        scan: Option<usize>,
     },
     /// Fuzzy-find a session across all sources
     Find,
@@ -931,19 +960,22 @@ Examples:
         #[arg(long)]
         pane: Option<String>,
     },
-    /// Export a session as markdown
+    /// Export a Markdown handoff or a full JSON session
     Export {
         /// Read a snapshot key returned by search --archived
         #[arg(long, requires = "id", conflicts_with = "last")]
         archived: bool,
-        /// Source (claude, codex, copilot, gemini)
+        /// Read a document key returned by search --history
+        #[arg(long, requires = "id", conflicts_with_all = ["last", "archived"])]
+        history: bool,
+        /// Source (claude, codex, copilot, gemini or a saved history source)
         source: String,
         /// Session ID (omit if using --last)
         id: Option<String>,
         /// Use the most recent session
         #[arg(long)]
         last: bool,
-        /// Write to file instead of stdout
+        /// Write Markdown by default. A .json or .json.zst file includes full tool output
         #[arg(short, long)]
         output: Option<String>,
     },
