@@ -32,7 +32,7 @@ TURNS = [
 ]
 
 
-def fixture(home, split=False):
+def fixture(home, split=False, distractors=False):
     project = home / "workspace"
     project.mkdir()
     (project / "AGENTS.md").write_text(
@@ -44,10 +44,11 @@ def fixture(home, split=False):
 
     def write(name, day, turns):
         with (root / f"{name}.jsonl").open("w") as f:
-            for (role, content), minute in zip(turns, (5, 8, 11, 15)):
+            for minute, (role, content) in enumerate(turns, 5):
+                blocks = [{"type": "text", "text": content}]
                 print(json.dumps({"type": role, "cwd": str(project),
                                   "timestamp": f"2026-12-{day}T15:{minute:02d}:00Z",
-                                  "message": {"content": content}}), file=f)
+                                  "message": {"role": role, "content": blocks}}), file=f)
 
     if split:
         write("proposal", 20, TURNS[:2])
@@ -55,7 +56,25 @@ def fixture(home, split=False):
         write("followup", 22, [("user", "Do you recall the Candlewick rollout window and port?")])
     else:
         write("checkpoint", 21, TURNS)
+    if distractors:
+        for i in range(12):
+            write(f"note-{i:02}", 23 + i // 3, [
+                ("user", "Check the documentation."),
+                ("assistant", "Candlewick rollout window and port. The Candlewick rollout window and port have not been verified."),
+                ("assistant", "Candlewick rollout review. No decision recorded in this summary."),
+            ])
     return project
+
+
+def check_fixture(home):
+    # Ensure the adapter can read both speakers before paying for any model calls.
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    for role, evidence in [("assistant", "Nothing has been deployed"), ("user", "amber window on port 83")]:
+        command = ["anycontext", "session", "search", evidence, "--source", "claude",
+                   "--role", role, "--format", "json"]
+        report = json.loads(subprocess.check_output(command, cwd=home, env=env))
+        if [r["id"] for r in report["results"]] != ["checkpoint"]:
+            raise RuntimeError(f"Fixture is missing the {role} evidence")
 
 
 def score(events):
@@ -82,6 +101,8 @@ def main():
     parser.add_argument("--case", choices=cases, action="append", help="Run a single prompt. Repeatable.")
     parser.add_argument("--split", action="store_true",
                         help="Put the proposal, correction and unanswered follow-up in different threads.")
+    parser.add_argument("--distractors", action="store_true",
+                        help="Add 12 later threads where only the assistant mentions the rollout.")
     args = parser.parse_args()
     if not shutil.which("anycontext") or not shutil.which("codex"):
         parser.error("Install anycontext and codex first")
@@ -92,7 +113,8 @@ def main():
     selected = args.case or list(cases)
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp).resolve()
-        project = fixture(home, args.split)
+        project = fixture(home, args.split, args.distractors)
+        check_fixture(home)
         # Preserve installed skill discovery and Codex authentication. Keep
         # session data outside the code folder and away from real transcripts.
         (home / ".agents").mkdir()

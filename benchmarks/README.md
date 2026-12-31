@@ -37,6 +37,8 @@ It sends synthetic prompts, skill instructions and retrieved fixture evidence to
 It points session discovery at a temporary home. It disables memory reads, web search, subagents and file writes.
 Run `python3 benchmarks/codex_recall.py --case happened` for one prompt. Omit `--case happened` to run all twelve.
 Add `--split` to store the proposal, correction and an unanswered follow-up in three separate threads.
+Use `--split --distractors --case remember` to add twelve newer threads where only the assistant mentions the rollout.
+The runner checks that search can read both the user's correction and the assistant's reply before calling Codex.
 
 In the initial ten history trials, Codex opened the skill, ran search, returned the fixture ID and answered with the corrected choice.
 On a repeat of “what happened here?” it read the transcript directly and skipped the CLI.
@@ -50,6 +52,11 @@ Codex read the transcript directly. It recovered the choice but never invoked An
 
 We also tested this rule in the host's global instructions.
 The ten history cases passed and both controls skipped the skill and search.
+All twelve passed again with the proposal and correction in separate threads.
+With twelve competing summaries, both `--case remember` and `--case recall` still recovered the correction.
+Codex found the right thread on its first search in those two trials.
+The fixed query `Candlewick rollout window port` returned only summaries in its first eight results.
+The same query with `--prompts` ranked the correction first.
 The CLI installs the skills. It does not modify host instructions to enforce this rule.
 
 ```md
@@ -135,7 +142,7 @@ The most recent source is a measure of retrieval order. It does not always answe
 
 We used [Funes Memory and English ShareGPT](https://huggingface.co/datasets/huggingface/recall-eval).
 Only the data is needed. [Funes](https://github.com/huggingface/funes) and its storage engine are not dependencies.
-Each unmodified question gets one CLI call. We count up to eight sessions, with three matched messages per session.
+The primary test makes one CLI call per unmodified question. We count up to eight sessions, with three matched messages per session.
 A session succeeds if a returned message index matches a gold index in that session.
 An excerpt can omit part of the answer. One result can contain three excerpts.
 Compare only runs with the same grouping and budget.
@@ -151,6 +158,18 @@ For long coding sessions, try `--ranked --limit 8 --hits 6`.
 With six excerpts per session, Funes Memory coverage rose from 145 to 182 of 240 questions.
 Median JSON size increased from 12,485 to 20,472.5 characters.
 The extra excerpts help when the right session ranks highly but the first three passages miss the evidence.
+
+If the first search misses the original request, repeat it with `--ranked --prompts --limit 16 --hits 2`.
+To measure this separately, pass `--hits 6 --prompt-pass` to the runner.
+The runner makes both calls on every question. It counts each question once if either call finds a labeled message.
+
+| Set | Six excerpts per session | Prompt search alone | Either search | Extra median JSON characters |
+| --- | ---: | ---: | ---: | ---: |
+| Funes Memory | 182/240 | 28/240 | 186/240 | 17,871 |
+| ShareGPT English | 100/100 | 0/100 | 100/100 | 12,522 |
+
+The extra search raised Funes decision coverage from 50/77 to 54/77. It retrieved no additional investigations or verdicts.
+It increases the total retrieval budget. Keep the first search for assistant replies.
 
 The literal baseline found zero labeled messages on both sets using the full question.
 The main gap is finding the user's decision in a long coding session.
