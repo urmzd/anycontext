@@ -159,9 +159,14 @@ Gemini CLI. Filter before you read.
 
 For a topic or a question, start with `--ranked`. The results can match only some query words.
 Read the excerpts and verify the source before inferring a preference or decision.
-For the user's wording, add `--role user`. For answers, leave the role open.
+For the user's wording, add `--prompts`. This excludes child agents and known context wrappers.
+For answers, leave the role open. Use `--role user` when child agents also matter.
 For decisions buried in long threads, use `--limit 8 --hits 6` and inspect the matched turns.
-If `truncated` is true, narrow the dates or raise `--scan` above its default of 500.
+The scan limit defaults to the larger of 500 and `--limit`. An explicit `--scan` takes priority.
+If `truncated` is true, check the limit and scan budget before reporting a miss.
+Use `--scan all` with ranked queries to include older threads.
+Use `--limit all --hits all` for all matching messages. Narrow the dates before adding `--full`.
+Use `--since all` to omit a lower time bound.
 Use literal search for an exact phrase or an older revision of an archived session.
 
 ```sh
@@ -169,7 +174,10 @@ Use literal search for an exact phrase or an older revision of an archived sessi
 anycontext session search "why did we change the rollout policy" --ranked --limit 8 --hits 6 --format json
 
 # What did I ask about rate limiting, in my own words only?
-anycontext session search "rate limit" --role user
+anycontext session search "rate limit" --prompts
+
+# All prompt text from the last week
+anycontext session search --prompts --since 7d --limit all --hits all --full --format json
 
 # Last week's Copilot work in one repo, as JSON
 anycontext session search --source copilot --project anycontext --since 7d --format json
@@ -184,6 +192,7 @@ anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 
 | Flag | Effect |
 | --- | --- |
+| `--prompts` | root user text, with an optional query. Cannot combine with `--role` |
 | `--role user\|assistant\|system\|tool` | only match messages from these roles (`human` aliases `user`) |
 | `--source claude\|codex\|copilot\|gemini` | restrict to one tool, repeatable |
 | `--project <substr>` | match project name or cwd |
@@ -194,11 +203,12 @@ anycontext session search "cargo\s+build" --regex --hits 10 --context 400
 | `--ranked` | score sessions before applying `--limit`, incompatible with `--regex` |
 | `--regex`, `--case-sensitive`, `--full` | pattern mode, exact case, whole matched messages |
 
-Every JSON result carries an `export_command`, so the follow-up is mechanical:
+List JSON is an array with `tool_slug`. Search JSON uses `results[].tool` and `results[].matches`.
+Each search result contains an `export_command`. Verify the tool and ID before running it.
 
 ```sh
 anycontext session search "flaky test" --role user --format json \
-  | jq -r '.results[0].export_command' | sh
+  | jq -r '.results[0].export_command // empty'
 ```
 
 Other session verbs:
@@ -209,11 +219,16 @@ anycontext session archive codex              # Include compressed Codex transcr
 anycontext session search --archived "slack" --role user --format json
 anycontext session import claude /path/to/session.json.zst  # Render a brief Markdown handoff
 anycontext session list                    # newest sessions across all sources
-anycontext session list --source claude --limit 50
+anycontext session list claude --limit all
 anycontext session find                    # interactive fuzzy picker
 anycontext session export claude --last -o handoff.md
+anycontext session export claude --last -o session.json.zst
 anycontext session sync claude codex --last # portable handoff staged for another tool
 ```
+
+For importable JSON, select a `.json` or `.json.zst` output file.
+Both include full tool inputs and outputs. Keep them private.
+Other filenames produce Markdown. With an output file, `--format json` prints a receipt.
 
 ## Usage statistics
 

@@ -66,8 +66,25 @@ pub fn run(source: Option<&str>) -> Result<Report> {
     Ok(report)
 }
 
-fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let file = fs::File::create(path)?;
+/// A JSON export contains full tool output. Publish only a complete, private file.
+pub fn export_json(path: &Path, session: &SessionIR) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        write_compressed(file.as_file_mut(), session)?;
+    } else {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, session)?;
+        writer.flush()?;
+    }
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn write_compressed(file: impl Write, value: &impl serde::Serialize) -> Result<()> {
     let mut encoder = zstd::Encoder::new(io::BufWriter::new(file), 3)?;
     serde_json::to_writer(&mut encoder, value)?;
     encoder.finish()?.flush()?;
@@ -136,7 +153,10 @@ pub fn snapshot(tool: &dyn SessionAdapter, meta: &SessionMetaIR) -> Result<(Path
             "transcript changed during capture, retry archive".into(),
         ));
     }
-    write_json(&tmp.path().join("session.json.zst"), &session)?;
+    write_compressed(
+        fs::File::create(tmp.path().join("session.json.zst"))?,
+        &session,
+    )?;
     serde_json::to_writer(fs::File::create(tmp.path().join("meta.json"))?, meta)?;
     fs::write(tmp.path().join("source-key"), original_key)?;
     // Order revisions without relying on directory order or a copied file's mtime.

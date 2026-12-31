@@ -3252,3 +3252,181 @@ fn ranked_search_recovers_long_word_typos_and_respects_exact_case() {
         assert_eq!(stdout_json(&out.stdout)["matched"], 0);
     }
 }
+
+#[test]
+fn session_export_json_files_round_trip_through_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_claude_session(home, "-demo", "abc", "please investigate", "report");
+    for name in ["session.json", "session.json.zst", "handoff.md"] {
+        let out = anycontext(home)
+            .args([
+                "session", "export", "claude", "abc", "--format", "json", "-o", name,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(stdout_json(&out.stdout)["path"], name);
+        let bytes = fs::read(home.join(name)).unwrap();
+        if name.ends_with(".md") {
+            assert!(bytes.starts_with(b"# Session Handoff"));
+            continue;
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let data = if name.ends_with(".zst") {
+            zstd::decode_all(&bytes[..]).unwrap()
+        } else {
+            bytes
+        };
+        let session = stdout_json(&data);
+        assert_eq!(
+            session["messages"][0]["content"][0]["text"],
+            "please investigate"
+        );
+        let handoff = anycontext(home)
+            .args(["session", "import", "codex", name, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            handoff.status.success(),
+            "{}",
+            String::from_utf8_lossy(&handoff.stderr)
+        );
+        let path = stdout_json(&handoff.stdout);
+        assert!(
+            fs::read_to_string(path["path"].as_str().unwrap())
+                .unwrap()
+                .contains("please investigate")
+        );
+    }
+}
+
+#[test]
+fn prompt_search_omits_child_context_and_finds_modern_codex_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let message = |text: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+        )
+    };
+    let header = |id: &str, parent: Option<&str>| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"parent_thread_id":parent,"cwd":"/demo","timestamp":"2026-12-25T01:02:03Z"}})
+        )
+    };
+    let main = header("root", None)
+        + &message("# AGENTS.md instructions")
+        + &"{}\n".repeat(22)
+        + &message("discuss cache eviction")
+        + &message("This session is being continued from a previous conversation about cache")
+        + &message("cache delivery");
+    fs::write(
+        dir.join("root.jsonl.zst"),
+        zstd::encode_all(main.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("child.jsonl"),
+        header("child", Some("root")) + &message("cache child copy"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = anycontext(home)
+            .args(["--format", "json", "sessions"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout_json(&out.stdout)
+    };
+    let list = run(&["list", "codex", "--since", "all", "--limit", "all"]);
+    assert_eq!(list, run(&["list", "--source", "codex"]));
+    let root = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "root")
+        .unwrap();
+    assert_eq!(root["first_prompt"], "discuss cache eviction");
+    let v = run(&[
+        "search",
+        "--prompts",
+        "--limit",
+        "all",
+        "--hits",
+        "all",
+        "--since",
+        "all",
+        "--scan",
+        "all",
+    ]);
+    assert_eq!(v["candidates"], 1);
+    assert_eq!(v["results"][0]["match_count"], 2);
+    assert_eq!(v["results"][0]["matches"][1]["index"], 2);
+    assert_eq!(run(&["search", "cache", "--role", "user"])["matched"], 2);
+    assert_eq!(
+        run(&["search", "cache", "--prompts", "--ranked"])["results"][0]["match_count"],
+        2
+    );
+    anycontext(home)
+        .args([
+            "session",
+            "search",
+            "cache",
+            "--prompts",
+            "--role",
+            "assistant",
+        ])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn session_search_large_limit_expands_only_an_implicit_scan_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..502 {
+        write_claude_session(
+            tmp.path(),
+            "-demo",
+            &format!("item-{i}"),
+            "archive prompts",
+            "response",
+        );
+    }
+    let run = |args: &[&str]| {
+        let out = anycontext(tmp.path())
+            .args([
+                "--format",
+                "json",
+                "session",
+                "search",
+                "--prompts",
+                "--limit",
+                "100000",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        stdout_json(&out.stdout)
+    };
+    let v = run(&[]);
+    assert_eq!(v["scanned"], 502);
+    assert_eq!(v["truncated"], false);
+    let limited = run(&["--scan", "7"]);
+    assert_eq!(limited["scanned"], 7);
+    assert_eq!(limited["truncated"], true);
+}

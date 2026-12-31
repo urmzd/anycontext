@@ -96,11 +96,11 @@ impl Ranker {
         };
         let first_prompt = session.messages.iter().position(|m| m.role == RoleIR::User);
         for (index, message) in session.messages.iter().enumerate() {
-            if !q.roles.is_empty() && !q.roles.contains(&message.role) {
+            if !q.accepts(message) {
                 continue;
             }
             let mut best: Option<Hit> = None;
-            for block in &message.content {
+            for block in message.content.iter().filter(|b| q.accepts_block(b)) {
                 let (kind, tool, text) = block_text(block);
                 let lower;
                 let body = if self.sensitive {

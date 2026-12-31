@@ -28,6 +28,7 @@ pub struct SearchQuery {
     pub text: Option<String>,
     pub regex: bool,
     pub ranked: bool,
+    pub prompts: bool,
     pub case_sensitive: bool,
     /// Tool slugs to search, empty means all available.
     pub sources: Vec<String>,
@@ -59,6 +60,7 @@ impl Default for SearchQuery {
             text: None,
             regex: false,
             ranked: false,
+            prompts: false,
             case_sensitive: false,
             sources: Vec::new(),
             roles: Vec::new(),
@@ -334,7 +336,7 @@ fn scan_one(
     let mut count = 0;
     if let Some(e) = &evidence {
         count = e.len();
-    } else if !matcher.is_noop() {
+    } else if q.prompts || !matcher.is_noop() {
         for (i, m) in session.messages.iter().enumerate() {
             if let Some(hit) = match_message(i, m, matcher, q) {
                 count += 1;
@@ -344,7 +346,7 @@ fn scan_one(
             }
         }
     }
-    if count == 0 && !matcher.is_noop() {
+    if count == 0 && (q.prompts || !matcher.is_noop()) {
         return Scan::Miss;
     }
     let mut result = to_result(&session, shown, count);
@@ -361,6 +363,9 @@ fn contains_ci(haystack: Option<&str>, needle: &str) -> bool {
 
 /// Metadata-only filters, applied before any session is opened.
 fn passes_meta(meta: &SessionMetaIR, q: &SearchQuery) -> bool {
+    if q.prompts && meta.lineage.is_child() {
+        return false;
+    }
     if !q.sources.is_empty() && !q.sources.iter().any(|s| slug_matches(s, &meta.tool_slug)) {
         return false;
     }
@@ -449,16 +454,47 @@ fn block_text(block: &ContentBlockIR) -> (&'static str, Option<String>, Cow<'_, 
     }
 }
 
+impl SearchQuery {
+    fn accepts(&self, msg: &MessageIR) -> bool {
+        if self.prompts {
+            return msg.role == RoleIR::User;
+        }
+        self.roles.is_empty() || self.roles.contains(&msg.role)
+    }
+
+    fn accepts_block(&self, block: &ContentBlockIR) -> bool {
+        if !self.prompts {
+            return true;
+        }
+        let ContentBlockIR::Text { text } = block else {
+            return false;
+        };
+        let text = text.trim_start();
+        ![
+            "# AGENTS.md",
+            "<environment_context>",
+            "<system-reminder>",
+            "<command-name>",
+            "<local-command-",
+            "[external_agent_tool_",
+            "This session is being continued from a previous conversation",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+            && !text.contains("<bash-input>")
+    }
+}
+
 fn match_message(
     index: usize,
     msg: &MessageIR,
     matcher: &Matcher,
     q: &SearchQuery,
 ) -> Option<MessageMatch> {
-    if !q.roles.is_empty() && !q.roles.contains(&msg.role) {
+    if !q.accepts(msg) {
         return None;
     }
-    for block in &msg.content {
+    for block in msg.content.iter().filter(|b| q.accepts_block(b)) {
         let (kind, tool, text) = block_text(block);
         let text = collapse(&text);
         if text.is_empty() {
@@ -585,7 +621,7 @@ pub fn search_scoped(
     // Metadata-only filters can be answered without opening anything, but the
     // moment a text, file, or tool filter is present the transcript has to be
     // read.
-    let needs_load = !matcher.is_noop() || q.file.is_some() || q.tool_used.is_some();
+    let needs_load = q.prompts || !matcher.is_noop() || q.file.is_some() || q.tool_used.is_some();
 
     let mut results = Vec::new();
     let mut scanned = 0usize;

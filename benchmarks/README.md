@@ -90,3 +90,10 @@ Both commands use the same synthetic Claude transcript and a 1080 × 360 termina
 ![Literal search finds no contiguous phrase](screenshots/before.png)
 
 ![Ranked search finds both terms in the same prompt](screenshots/after.png)
+
+Both commands below use the same synthetic Codex transcript and the same terminal dimensions.
+The first prompt appears in a response item without a separate user event.
+
+![Missing prompt and rejected plural command](screenshots/prompts-before.png)
+
+![Visible first prompt and root prompt search](screenshots/prompts-after.png)

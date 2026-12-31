@@ -321,11 +321,13 @@ fn main() -> color_eyre::Result<()> {
             }
             SessionAction::List {
                 source,
+                source_flag,
                 project,
                 since,
                 until,
                 limit,
             } => {
+                let source = source.or(source_flag);
                 // One named source keeps that adapter's ordering; omitting it
                 // merges every available source, newest first.
                 let mut sessions = match &source {
@@ -334,6 +336,7 @@ fn main() -> color_eyre::Result<()> {
                 };
                 let since = since
                     .as_deref()
+                    .filter(|s| !s.eq_ignore_ascii_case("all"))
                     .map(session::search::parse_time)
                     .transpose()?;
                 let until = until
@@ -388,6 +391,7 @@ fn main() -> color_eyre::Result<()> {
             SessionAction::Search {
                 archived,
                 query,
+                prompts,
                 roles,
                 sources,
                 project,
@@ -406,6 +410,7 @@ fn main() -> color_eyre::Result<()> {
             } => {
                 let q = session::search::SearchQuery {
                     text: query,
+                    prompts,
                     ranked,
                     regex,
                     case_sensitive,
@@ -419,6 +424,7 @@ fn main() -> color_eyre::Result<()> {
                     tool_used,
                     since: since
                         .as_deref()
+                        .filter(|s| !s.eq_ignore_ascii_case("all"))
                         .map(session::search::parse_time)
                         .transpose()?,
                     until: until
@@ -429,7 +435,7 @@ fn main() -> color_eyre::Result<()> {
                     hits_per_session: hits,
                     context,
                     full,
-                    scan,
+                    scan: scan.unwrap_or_else(|| limit.max(500)),
                 };
                 let report = session::search::search(&q, archived)?;
                 session::search::print_report(&report, cli.format == OutputFormat::Json)?;
@@ -454,10 +460,14 @@ fn main() -> color_eyre::Result<()> {
                     )
                     .into());
                 };
-                let markdown = session::render::render_markdown(&sess);
+                let markdown = || session::render::render_markdown(&sess);
                 let json = cli.format == OutputFormat::Json;
                 if let Some(path) = output {
-                    std::fs::write(&path, &markdown)?;
+                    if path.ends_with(".json") || path.ends_with(".json.zst") {
+                        session::archive::export_json(std::path::Path::new(&path), &sess)?;
+                    } else {
+                        std::fs::write(&path, markdown())?;
+                    }
                     if json {
                         println!(
                             "{}",
@@ -476,11 +486,11 @@ fn main() -> color_eyre::Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "id": sess.id,
                             "source": source,
-                            "markdown": markdown,
+                            "markdown": markdown(),
                         }))?
                     );
                 } else {
-                    print!("{markdown}");
+                    print!("{}", markdown());
                 }
             }
             SessionAction::Sync {
