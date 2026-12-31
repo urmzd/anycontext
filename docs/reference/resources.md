@@ -489,13 +489,19 @@ Open protocol for connecting AI applications to external data sources, tools, an
 
 ### Configuration Files
 
-Only three tools expose an `mcp_config_path()` and are therefore **anycontext write targets**: Claude Code (`.claude/settings.json`), Gemini CLI (`.gemini/settings.json`), and Cursor (`.cursor/mcp.json`). The remaining rows below (`~/.claude.json`, `.vscode/mcp.json`, etc.) are **spec reference** for where the MCP ecosystem stores config; anycontext does not write them.
+Nine tools expose an `mcp_config_path()` and are therefore **anycontext write targets**: the rows marked **Yes** below. The remaining rows (`~/.claude.json`, `.vscode/mcp.json`, etc.) are **spec reference** for where the MCP ecosystem stores config; anycontext does not write them.
 
 | Tool | File | Location | anycontext write target | Docs |
 |------|------|----------|------------------------|------|
 | Claude Code | `.claude/settings.json` | User/global (`mcpServers` key) | **Yes** | https://code.claude.com/docs/en/mcp |
 | Gemini CLI | `.gemini/settings.json` | User/global + project (`mcpServers` key) | **Yes** | https://geminicli.com/docs/tools/mcp-server/ |
 | Cursor | `.cursor/mcp.json` | User/global + project (`mcpServers` key) | **Yes** | |
+| Cline | `.cline/mcp_settings.json` | User/global (`mcpServers` key) | **Yes** | |
+| Windsurf | `.codeium/windsurf/mcp_config.json` | User/global (`mcpServers` key) | **Yes** | |
+| GitHub Copilot | `.copilot/mcp-config.json` | User/global (`mcpServers` key) | **Yes** | |
+| Amp | `.config/amp/settings.json` | User/global (`amp.mcpServers` key) | **Yes** | |
+| Codex | `.codex/config.toml` | User/global (`mcp_servers` table) | **Yes** | |
+| OpenCode | `.config/opencode/opencode.json` | User/global (`mcp` key) | **Yes** | |
 | Claude Code | `.mcp.json` | Project root (shared, commit to git) | project scoped (not adopted by `sync`) | https://code.claude.com/docs/en/mcp |
 | Claude Code | `~/.claude.json` | User/local scope (`mcpServers` key) | reference only | https://code.claude.com/docs/en/mcp |
 | VS Code | `.vscode/mcp.json` | Workspace | reference only | |
@@ -536,7 +542,7 @@ Projects declare their MCP servers in `.mcp.json` at the project root. The tool 
 
 ### anycontext MCP Management
 
-anycontext keeps a **canonical store** of MCP servers at `~/.agents/mcp/<name>.json` (one file per server, in the same shape tools expect) and injects each into the native configs of MCP-capable installed tools (Claude Code, Gemini CLI, Cursor).
+anycontext keeps a **canonical store** of MCP servers at `~/.agents/mcp/<name>.json` (one file per server, in the same shape tools expect) and injects each into the native configs of MCP-capable installed tools (the nine write targets above).
 
 Layers:
 
