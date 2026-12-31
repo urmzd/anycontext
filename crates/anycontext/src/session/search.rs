@@ -19,7 +19,14 @@ use serde::Serialize;
 use crate::error::{AppError, Result};
 
 use super::ir::{ContentBlockIR, MessageIR, RoleIR, SessionIR, SessionMetaIR};
-use super::{adapters, discover};
+use super::{adapters, discover, history};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Corpus {
+    Live,
+    Archive,
+    History,
+}
 
 /// Everything the user asked for, resolved from CLI flags.
 #[derive(Debug, Clone)]
@@ -99,6 +106,8 @@ pub struct SearchResult {
     pub lineage: super::ir::Lineage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<std::path::PathBuf>,
     pub tool: String,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,23 +297,26 @@ fn scan_one(
     matcher: &Matcher,
     pre: &Prefilter,
     ranker: Option<&Ranker>,
-    archived: bool,
+    corpus: Corpus,
 ) -> Scan {
     if !pre.may_match(meta.source_path.as_deref()) {
         return Scan::Prefiltered;
     }
-    let Some(adapter) = adapters::adapter_for_tool(&meta.tool_slug) else {
-        return Scan::Unreadable;
-    };
-    // A transcript that fails to parse is skipped, not fatal — one corrupt
-    // file must not sink a search across every tool.
-    let loaded = if archived {
-        let Some(path) = meta.source_path.as_deref() else {
-            return Scan::Unreadable;
-        };
-        super::archive::read_json(path)
-    } else {
-        adapter.load_from_meta(meta)
+    // A corrupt transcript should not prevent searching other sessions.
+    let loaded = match corpus {
+        Corpus::History => history::load(meta),
+        Corpus::Archive => {
+            let Some(path) = meta.source_path.as_deref() else {
+                return Scan::Unreadable;
+            };
+            super::archive::read_json(path)
+        }
+        Corpus::Live => {
+            let Some(adapter) = adapters::adapter_for_tool(&meta.tool_slug) else {
+                return Scan::Unreadable;
+            };
+            adapter.load_from_meta(meta)
+        }
     };
     let Ok(session) = loaded else {
         return Scan::Unreadable;
@@ -350,7 +362,9 @@ fn scan_one(
         return Scan::Miss;
     }
     let mut result = to_result(&session, shown, count);
-    if archived {
+    if corpus == Corpus::History {
+        result.history = meta.source_path.clone();
+    } else if corpus == Corpus::Archive {
         result.archive = meta.source_path.clone();
         result.tool = meta.tool_slug.clone();
     }
@@ -528,6 +542,7 @@ fn to_result(session: &SessionIR, matches: Vec<MessageMatch>, match_count: usize
     SearchResult {
         lineage: session.lineage.clone(),
         archive: None,
+        history: None,
         tool: session.tool_slug.clone(),
         id: session.id.clone(),
         project: session.project.clone(),
@@ -550,27 +565,30 @@ fn to_result(session: &SessionIR, matches: Vec<MessageMatch>, match_count: usize
 }
 
 /// Visit sessions newest first. Ranked searches apply the result limit after scoring.
-pub fn search(q: &SearchQuery, archived: bool) -> Result<SearchReport> {
-    search_scoped(q, archived, |_| true)
+pub fn search(q: &SearchQuery, corpus: Corpus) -> Result<SearchReport> {
+    search_scoped(q, corpus, |_| true)
 }
 
 /// Apply an additional metadata boundary before opening matching transcripts.
 pub fn search_scoped(
     q: &SearchQuery,
-    archived: bool,
+    corpus: Corpus,
     include: impl Fn(&SessionMetaIR) -> bool,
 ) -> Result<SearchReport> {
     let ranker = Ranker::build(q)?;
     let matcher = Matcher::build(q)?;
-    let sources: Vec<String> = (if archived {
-        adapters::all_session_adapters()
-    } else {
-        adapters::available_session_adapters()
-    })
-    .iter()
-    .map(|a| a.tool_slug().to_string())
-    .filter(|slug| q.sources.is_empty() || q.sources.iter().any(|s| slug_matches(s, slug)))
-    .collect();
+    let mut sources: Vec<String> = match corpus {
+        Corpus::History => history::sources(),
+        Corpus::Live | Corpus::Archive => {
+            let tools = if corpus == Corpus::Archive {
+                adapters::all_session_adapters()
+            } else {
+                adapters::available_session_adapters()
+            };
+            tools.iter().map(|a| a.tool_slug().to_string()).collect()
+        }
+    };
+    sources.retain(|slug| q.sources.is_empty() || q.sources.iter().any(|s| slug_matches(s, slug)));
 
     if !q.sources.is_empty() && sources.is_empty() {
         return Err(AppError::Other(format!(
@@ -579,16 +597,16 @@ pub fn search_scoped(
         )));
     }
 
-    let mut candidates: Vec<SessionMetaIR> = (if archived {
-        super::archive::list()?
-    } else {
-        discover::discover_where(|slug| sources.iter().any(|s| s == slug))?
-    })
+    let mut candidates: Vec<SessionMetaIR> = match corpus {
+        Corpus::Archive => super::archive::list()?,
+        Corpus::History => history::list(&sources),
+        Corpus::Live => discover::discover_where(|slug| sources.iter().any(|s| s == slug))?,
+    }
     .into_iter()
     .filter(|m| passes_meta(m, q) && include(m))
     .collect();
 
-    if archived && q.ranked {
+    if corpus == Corpus::Archive && q.ranked {
         // Repeated snapshots should not drown out independent evidence.
         // Keep ambiguous revisions and unrelated files with a shared ID.
         candidates.sort_by(|a, b| (&a.tool_slug, &a.id).cmp(&(&b.tool_slug, &b.id)));
@@ -637,7 +655,12 @@ pub fn search_scoped(
             .take(q.limit)
             .map(|meta| SearchResult {
                 lineage: meta.lineage.clone(),
-                archive: archived.then(|| meta.source_path.clone()).flatten(),
+                archive: (corpus == Corpus::Archive)
+                    .then(|| meta.source_path.clone())
+                    .flatten(),
+                history: (corpus == Corpus::History)
+                    .then(|| meta.source_path.clone())
+                    .flatten(),
                 tool: meta.tool_slug.clone(),
                 id: meta.id.clone(),
                 project: meta.project.clone(),
@@ -667,7 +690,7 @@ pub fn search_scoped(
             let group = &candidates[offset..offset + size];
             let outcomes: Vec<Scan> = group
                 .par_iter()
-                .map(|meta| scan_one(meta, q, &matcher, &pre, ranker.as_ref(), archived))
+                .map(|meta| scan_one(meta, q, &matcher, &pre, ranker.as_ref(), corpus))
                 .collect();
             for outcome in outcomes {
                 offset += 1;
@@ -696,7 +719,17 @@ pub fn search_scoped(
         }
     }
 
-    if archived {
+    if corpus == Corpus::History {
+        for result in &mut results {
+            if let Some(path) = &result.history {
+                result.export_command = format!(
+                    "anycontext session export {} {} --history",
+                    result.tool,
+                    history::key(path)
+                );
+            }
+        }
+    } else if corpus == Corpus::Archive {
         for result in &mut results {
             if let Some(key) = result
                 .archive
@@ -879,7 +912,7 @@ mod tests {
             roles: vec![RoleIR::User],
             ..Default::default()
         };
-        let err = search(&q, false).unwrap_err().to_string();
+        let err = search(&q, Corpus::Live).unwrap_err().to_string();
         assert!(err.contains("--role narrows"), "got: {err}");
     }
 

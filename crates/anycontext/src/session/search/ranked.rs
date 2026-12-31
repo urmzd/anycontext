@@ -11,6 +11,7 @@ pub(super) struct Ranker {
     variants: HashMap<String, usize>,
     phrase: String,
     sensitive: bool,
+    recent_prompts: bool,
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -80,7 +81,10 @@ impl Ranker {
                 }
             }
         }
+        let recent_prompts = (q.prompts || q.roles == [RoleIR::User])
+            && !words(&phrase).any(|w| matches!(w, "first" | "original" | "initial" | "earliest"));
         Ok(Some(Self {
+            recent_prompts,
             variants,
             terms,
             phrase,
@@ -89,7 +93,16 @@ impl Ranker {
     }
 
     pub(super) fn collect(&self, session: &SessionIR, q: &SearchQuery) -> Evidence {
+        // In a plain dialogue every reply is a conclusion. Give extra
+        // weight to closing answers only where progress or tools intervene.
+        let progress = q.roles.is_empty()
+            && !q.prompts
+            && (!session.tools_used.is_empty()
+                || session.messages.windows(2).any(|pair| {
+                    pair[0].role == RoleIR::Assistant && pair[1].role == RoleIR::Assistant
+                }));
         let mut evidence = Evidence {
+            progress,
             counts: vec![0.; self.terms.len()],
             hits: Vec::new(),
             length: 0,
@@ -178,6 +191,20 @@ impl Ranker {
                     1.
                 };
                 let confidence = 0.4 + 0.6 * exact.count_ones() as f64 / mask.count_ones() as f64;
+                // A final answer is usually more useful than a progress log.
+                // Do not consult excluded messages for role-specific searches.
+                let conclusion = if kind == "text"
+                    && message.role == RoleIR::Assistant
+                    && progress
+                    && session
+                        .messages
+                        .get(index + 1)
+                        .is_none_or(|m| m.role == RoleIR::User)
+                {
+                    1.6
+                } else {
+                    1.
+                };
                 let quality = confidence
                     * weight
                     * prompt
@@ -192,6 +219,7 @@ impl Ranker {
                         tf: tf[..self.terms.len()].into(),
                         length,
                         score: 0.,
+                        conclusion,
                         imported_tool: kind == "text"
                             && (body.contains("<bash-input>")
                                 || body.starts_with("[external_agent_tool_")),
@@ -211,6 +239,41 @@ impl Ranker {
             }
         }
         evidence
+    }
+
+    // A speaker can refer to a project as "it". Use the project name to
+    // rank matching messages, never to manufacture a hit with no text match.
+    fn context_score(&self, result: &SearchResult, idf: &[f64]) -> f64 {
+        let folder = result
+            .cwd
+            .as_deref()
+            .and_then(|s| std::path::Path::new(s).file_name())
+            .and_then(|s| s.to_str());
+        let mut strengths = [0.0f64; 64];
+        for (value, weight) in [
+            (result.project.as_deref(), 1.5),
+            (folder, 1.5),
+            (result.summary.as_deref(), 0.65),
+        ] {
+            let Some(value) = value else { continue };
+            let lower;
+            let value = if self.sensitive {
+                value
+            } else {
+                lower = value.to_lowercase();
+                &lower
+            };
+            for word in words(value).take(40) {
+                if let Some(&i) = self.terms.get(stem(word)) {
+                    strengths[i] = strengths[i].max(weight);
+                }
+            }
+        }
+        strengths
+            .iter()
+            .zip(idf)
+            .map(|(strength, rarity)| strength * rarity)
+            .sum()
     }
 
     pub(super) fn finish(
@@ -243,9 +306,12 @@ impl Ranker {
         let mut scored = Vec::new();
         for (mut result, mut e) in candidates {
             let score = e.rank(&idf, &weights);
+            if self.recent_prompts {
+                e.prefer_recent(&idf);
+            }
             // Child agents often repeat the parent request verbatim.
             let origin = if result.lineage.is_child() { 0.5 } else { 1. };
-            let relevance = origin * score;
+            let relevance = origin * (score + self.context_score(&result, &idf));
             result.matches = e
                 .hits
                 .into_iter()
@@ -269,12 +335,14 @@ struct Hit {
     quality: f64,
     length: usize,
     score: f64,
+    conclusion: f64,
     imported_tool: bool,
     tf: Box<[u8]>,
     message: MessageMatch,
 }
 
 pub(super) struct Evidence {
+    progress: bool,
     counts: Vec<f64>,
     length: usize,
     hits: Vec<Hit>,
@@ -314,7 +382,7 @@ impl Evidence {
                 .sum();
             let mut score = lexical * h.quality.sqrt();
             if h.message.role == RoleIR::Assistant && h.message.kind == "text" {
-                score *= 1.15;
+                score *= 1.15 * h.conclusion;
                 if let Some((index, context)) = previous
                     && index + 1 == h.message.index
                 {
@@ -352,7 +420,53 @@ impl Evidence {
                 .then(b.message.index.cmp(&a.message.index))
         });
 
+        // Three assistant restatements can hide the actual user decision.
+        // Retain the top two results and surface a competitive primary source.
+        if self.hits.len() > 3
+            && (self.progress || self.hits.iter().any(|h| h.imported_tool))
+            && let Some(i) = self.hits.iter().position(|h| {
+                h.message.role == RoleIR::User && h.message.kind == "text" && !h.imported_tool
+            })
+            && i > 2
+            && self.hits[i].score >= 0.25 * self.hits[0].score
+        {
+            self.hits[2..=i].rotate_right(1);
+        }
+
         session + best + 0.15 * self.hits[0].score
+    }
+
+    // A later preference often reuses the same topic words without repeating
+    // the whole question. Break close ties in favor of the newer statement.
+    // Preserve specific searches when an update drops a distinctive term.
+    fn prefer_recent(&mut self, idf: &[f64]) {
+        let first = &self.hits[0];
+        if first.mask.count_ones() < 2 || first.imported_tool {
+            return;
+        }
+        let coverage = |mask: u64| {
+            idf.iter()
+                .enumerate()
+                .filter_map(|(i, value)| (mask & (1 << i) != 0).then_some(*value))
+                .sum::<f64>()
+        };
+        let minimum = 0.85 * coverage(first.mask);
+        let newer = self
+            .hits
+            .iter()
+            .enumerate()
+            .take_while(|(_, h)| h.score >= first.score * 0.7)
+            .filter(|(_, h)| {
+                h.message.index > first.message.index
+                    && h.message.kind == "text"
+                    && !h.imported_tool
+                    && (h.mask & first.mask).count_ones() >= 2
+                    && coverage(h.mask & first.mask) >= minimum
+            })
+            .max_by_key(|(_, h)| h.message.index);
+        if let Some((i, _)) = newer {
+            self.hits[..=i].rotate_right(1);
+        }
     }
 
     pub(super) fn len(&self) -> usize {

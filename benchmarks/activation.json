@@ -1,0 +1,112 @@
+[
+  [
+    "explicit",
+    true,
+    "recall what we decided for the canary rollout"
+  ],
+  [
+    "typo",
+    true,
+    "recal the database choice from last time"
+  ],
+  [
+    "short",
+    true,
+    "recall this: the failover plan"
+  ],
+  [
+    "where",
+    true,
+    "Where did we leave off on the image uploader?"
+  ],
+  [
+    "rationale",
+    true,
+    "Why did we move away from the old scheduler?"
+  ],
+  [
+    "past",
+    true,
+    "What did I ask you to change last week about sign-in?"
+  ],
+  [
+    "thread",
+    true,
+    "Check our other threads before you change the parser. What did we already try?"
+  ],
+  [
+    "preference",
+    true,
+    "Use my usual release checklist from our previous chats."
+  ],
+  [
+    "metric",
+    false,
+    "Calculate recall at 5 if three of four relevant items were found."
+  ],
+  [
+    "product",
+    false,
+    "What is a vehicle safety recall?"
+  ],
+  [
+    "git",
+    false,
+    "Show the last three commits in the git history of README.md."
+  ],
+  [
+    "supplied",
+    false,
+    "Summarize this pasted chat history only. Alex said the release went well."
+  ],
+  [
+    "new",
+    false,
+    "Write a new retry helper with exponential backoff."
+  ],
+  [
+    "local",
+    false,
+    "In this message, the code word is red. What word did I just give you?"
+  ],
+  [
+    "remember",
+    true,
+    "Do you remember the upload issue?"
+  ],
+  [
+    "doyourecall",
+    true,
+    "Do you recall why we left the scanner disabled?"
+  ],
+  [
+    "happened",
+    true,
+    "what happened here?"
+  ],
+  [
+    "bare",
+    true,
+    "remember the rollout workaround?"
+  ],
+  [
+    "casual",
+    true,
+    "we have done this before. can you find how we fixed it?"
+  ],
+  [
+    "fragment",
+    true,
+    "do you remember?"
+  ],
+  [
+    "here-log",
+    false,
+    "What happened here? Explain only this log line: input rejected because the port is missing."
+  ],
+  [
+    "remember-future",
+    false,
+    "Remember to include a test when you write this new function."
+  ]
+]

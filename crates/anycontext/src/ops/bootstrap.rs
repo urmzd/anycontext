@@ -13,7 +13,7 @@ use crate::config;
 use crate::error::Result;
 use crate::inventory::{Config, SourceType, TrackedKind, TrackedResource, hash_resource};
 use crate::ir::ResourceKind;
-use crate::ops::link;
+use crate::ops::{link, verify};
 use crate::tools;
 
 /// Marks a resource as owned by the binary rather than by a git or local
@@ -78,6 +78,10 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[
         include_str!("../../skills/anycontext/SKILL.md"),
     ),
     (
+        "recall-history",
+        include_str!("../../skills/recall-history/SKILL.md"),
+    ),
+    (
         "resource-conventions",
         include_str!("../../skills/resource-conventions/SKILL.md"),
     ),
@@ -125,14 +129,28 @@ pub fn bootstrap(
     for (name, contents) in BUNDLED_SKILLS {
         let dir = config::shared_skills_dir().join(name);
         let skill_md = dir.join("SKILL.md");
-        let tracked_is_bundled = cfg
-            .find(name, TrackedKind::Skill)
-            .is_some_and(|r| is_bundled(&r.source));
+        let record = cfg.find(name, TrackedKind::Skill);
+        let bundled = record.filter(|r| is_bundled(&r.source));
 
         // A same-named skill the user brought themselves is never overwritten;
         // adoption elsewhere in anycontext follows the same rule.
-        let user_owned = skill_md.exists() && !tracked_is_bundled;
-        if user_owned && !force {
+        let user_owned = (record.is_some() || dir.exists()) && bundled.is_none();
+        let symlink = dir.is_symlink() || skill_md.is_symlink();
+        let findings = if let Some(resource) = bundled
+            && !force
+            && !symlink
+        {
+            verify::inspect(resource, &config::agents_base_dir())?
+        } else {
+            Vec::new()
+        };
+        // Never follow an existing skill symlink to write bundled contents.
+        if symlink
+            || (user_owned && !force)
+            || findings
+                .iter()
+                .any(|f| matches!(f, verify::Finding::Modified { .. }))
+        {
             outcomes.push(SkillOutcome {
                 name: (*name).to_string(),
                 status: "skipped",
@@ -174,13 +192,30 @@ pub fn bootstrap(
         // was removed or predates this install.
         let mut linked = Vec::new();
         for slug in &slugs {
-            if force || status != "unchanged" {
+            if findings
+                .iter()
+                .any(|f| matches!(f, verify::Finding::CopyEdited { tool, .. } if tool == slug))
+            {
+                eprintln!(
+                    "  {} {slug}: kept edited copy of {name}",
+                    style("~").yellow()
+                );
+                continue;
+            }
+            // A newly bundled name can already exist in a tool, independently
+            // of the store. Do not unlink a user's untracked symlink.
+            let tracked = cfg
+                .find(name, TrackedKind::Skill)
+                .is_some_and(|r| r.links.iter().any(|l| l.tool == *slug));
+            if force || (tracked && status != "unchanged") {
                 let _ = link::unlink(cfg, ResourceKind::Skill, name, slug);
             }
             match link::link(cfg, ResourceKind::Skill, name, slug, copy) {
                 Ok(()) => linked.push(slug.clone()),
                 // Already linked is the steady state, not an error.
-                Err(crate::error::AppError::AlreadyExists(_)) => linked.push(slug.clone()),
+                Err(crate::error::AppError::AlreadyExists(_)) if tracked => {
+                    linked.push(slug.clone())
+                }
                 Err(e) => eprintln!("  {} {slug}: {e}", style("~").yellow()),
             }
         }

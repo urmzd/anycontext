@@ -1,8 +1,45 @@
 # Session retrieval benchmarks
 
-Both scripts run the release CLI against synthetic vendor files in a temporary home directory.
-They send no questions to a model. They measure retrieval, not answer correctness or permanent learning.
+The retrieval runners use temporary local files and send no questions to a model.
+They measure which evidence the CLI retrieves. The optional activation runner calls a model.
 We used these datasets during development. These scores are not blind estimates.
+
+## Skill activation
+
+We tested 14 requests about earlier work and eight controls from [activation.json](activation.json).
+These include short questions, spelling errors, prior preferences and requests that only imply a need for history.
+Controls include a product recall, a retrieval metric, a reminder and a question answered by a supplied log.
+
+| Claude Sonnet 5.6, one turn per prompt | Used Anycontext for history | Used Anycontext on controls |
+| --- | ---: | ---: |
+| Installed 0.22.0 skills | 5/14 | 0/8 |
+| With recall-history | 14/14 | 0/8 |
+
+The runner counts a real `Skill` call to `recall-history` or `anycontext`.
+The model could only select skills. We included Mnemonist, import-memory and rag as competing skills.
+Model versions, tool permissions and other installed skills can change the results.
+In three separate read-only Codex trials, the agent called the CLI and recovered a corrected rollout choice.
+Those trials used a synthetic project with one transcript. They did not measure performance across the whole corpus.
+
+The following optional command uses your Claude account and may incur charges.
+It sends synthetic prompts and skill metadata to Claude. Include only trusted skills.
+Use `--case happened` for one prompt. Omit competitor arguments to test the bundled catalog alone.
+
+```sh
+python3 benchmarks/activation.py target/release/anycontext \
+  --competitor ~/.agents/skills/mnemonist \
+  --competitor ~/.agents/skills/import-memory \
+  --competitor ~/.agents/skills/rag
+```
+
+## Corrections and archive consolidation
+
+`python3 benchmarks/updates.py target/release/anycontext` appends four instructions for each of twelve topics.
+After every round it writes a snapshot and searches both live and archived prompts.
+The latest choice ranked first in 48/48 live queries and 48/48 archived queries.
+Ranked search returned twelve current sessions from 48 snapshots. Literal search retained the older instructions.
+After a rewrite removed an obsolete term, ranked search returned zero stale matches.
+This exercise tests evidence selection after updates. It trains no model and creates no permanent summaries.
 
 ## LongMemEval-S
 
@@ -29,6 +66,7 @@ The literal baseline searches for the entire question. BM25 uses session-level t
 ## Hugging Face recall-eval
 
 We used [Funes Memory and English ShareGPT](https://huggingface.co/datasets/huggingface/recall-eval).
+Only the data is needed. [Funes](https://github.com/huggingface/funes) and its storage engine are not dependencies.
 Each unmodified question gets one CLI call. We count up to eight sessions, with three matched messages per session.
 A session succeeds if a returned message index matches a gold index in that session.
 An excerpt can omit part of the answer. One result can contain three excerpts.
@@ -38,12 +76,12 @@ It preserves a map back to the original message indices.
 
 | Set | First session | First five | First eight | Mean reciprocal rank |
 | --- | ---: | ---: | ---: | ---: |
-| Funes Memory | 85/240 | 124/240 | 134/240 | 0.424 |
+| Funes Memory | 93/240 | 138/240 | 146/240 | 0.465 |
 | ShareGPT English | 96/100 | 98/100 | 98/100 | 0.970 |
 
 For long coding sessions, try `--ranked --limit 8 --hits 6`.
-With six excerpts per session, Funes Memory coverage rose from 134 to 175 of 240 questions.
-Median JSON size increased from 12,629 to 20,546 characters.
+With six excerpts per session, Funes Memory coverage rose from 146 to 182 of 240 questions.
+Median JSON size increased from 12,487 to 20,478 characters.
 The extra excerpts help when the right session ranks highly but the first three passages miss the evidence.
 
 The literal baseline found zero labeled messages on both sets using the full question.
@@ -97,3 +135,15 @@ The first prompt appears in a response item without a separate user event.
 ![Missing prompt and rejected plural command](screenshots/prompts-before.png)
 
 ![Visible first prompt and root prompt search](screenshots/prompts-after.png)
+
+The next pair uses the same saved Markdown chat in a 1220 × 360 terminal.
+
+![Earlier CLI rejects history search](screenshots/history-before.png)
+
+![Ranked search returns the saved decision](screenshots/history-after.png)
+
+The final pair shows the bundled skills in a clean installation at 1220 × 444.
+
+![Earlier bootstrap installs two skills](screenshots/skills-before.png)
+
+![Bootstrap also installs recall-history](screenshots/skills-after.png)

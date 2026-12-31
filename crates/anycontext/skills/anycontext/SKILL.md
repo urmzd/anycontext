@@ -1,9 +1,12 @@
 ---
 name: anycontext
-description: Bring your context to any AI coding tool with the anycontext CLI. It keeps skills, agents, MCP servers, memories, project guides and past sessions once in ~/.agents and links them into Claude Code, Codex, Copilot, Gemini, Cursor and others. Use for /anycontext migrate, removing a legacy AgentSpec installation, resuming a session across harnesses, or when the user asks for any context on a topic or project (for example, got any context on the billing work?) and past sessions or memories may hold it, when they want to install or share a skill, register an MCP server everywhere, hand a session off to another tool, group skills into profiles and turn them on or off, find out why a skill is missing from a tool, or resolve an integrity warning.
+description: Manage skills, profiles, MCP servers and session handoffs across coding tools with Anycontext. Use for Anycontext commands, /anycontext migrate, AgentSpec removal, skill installation, missing links, integrity warnings and cross-tool resume. For questions about past work or decisions, use recall-history.
 ---
 
 # anycontext
+
+For "do you remember", "recall" or questions that depend on past work, start with `recall-history`.
+If it is unavailable, use the session search commands below.
 
 `anycontext` keeps one canonical copy of your agent resources in `~/.agents/` and
 renders them into explicitly selected AI coding tools. Register a resource once,
@@ -217,6 +220,7 @@ Other session verbs:
 anycontext session archive                    # Save local JSON snapshots for all four tools
 anycontext session archive codex              # Include compressed Codex transcripts
 anycontext session search --archived "slack" --role user --format json
+anycontext session search --history "rollout policy" --ranked --scan all --format json  # Saved Markdown chats
 anycontext session import claude /path/to/session.json.zst  # Render a brief Markdown handoff
 anycontext session list                    # newest sessions across all sources
 anycontext session list claude --limit all

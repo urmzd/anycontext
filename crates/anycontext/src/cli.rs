@@ -215,7 +215,7 @@ with `enabled: false` there starts off on every machine. `profile on` and
     },
     /// Install anycontext's own usage skills so AI tools know how to drive it
     #[command(long_about = "\
-Write the skills bundled in this binary (anycontext, resource-conventions)
+Write the bundled skills (anycontext, recall-history, resource-conventions)
 into ~/.agents/skills/ and link them into every installed AI tool, so the agents
 on this machine can discover and drive anycontext without being told how.
 
@@ -885,7 +885,7 @@ results with tool, matches and export_command.
 
 Use --ranked for a question or words in any order. It accepts partial matches
 and ranks the scanned sessions before applying --limit. Check the excerpts.
-Use --scan all for older sessions.
+Use --scan all for older sessions. With --history, search local Markdown exports.
 For every prompt, set both --limit all and --hits all. This can produce large output.
 
 Examples:
@@ -898,6 +898,9 @@ Examples:
         /// Search local JSON snapshots instead of live vendor files
         #[arg(long)]
         archived: bool,
+        /// Search saved Markdown conversations under ~/.agents/sessions/history
+        #[arg(long, conflicts_with = "archived")]
+        history: bool,
         /// Text to look for; omit to list sessions matching the metadata filters
         query: Option<String>,
         /// Search user text in root sessions, excluding known context and tool wrappers
@@ -962,7 +965,10 @@ Examples:
         /// Read a snapshot key returned by search --archived
         #[arg(long, requires = "id", conflicts_with = "last")]
         archived: bool,
-        /// Source (claude, codex, copilot, gemini)
+        /// Read a document key returned by search --history
+        #[arg(long, requires = "id", conflicts_with_all = ["last", "archived"])]
+        history: bool,
+        /// Source (claude, codex, copilot, gemini or a saved history source)
         source: String,
         /// Session ID (omit if using --last)
         id: Option<String>,

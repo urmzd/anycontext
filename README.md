@@ -121,6 +121,12 @@ anycontext session search "why did we change the rollout policy" --ranked
 
 ## Find a past decision
 
+Run `anycontext bootstrap` and open a fresh chat in your coding tool.
+Ask “Do you remember why we changed the rollout policy?” or “What happened here?”
+The [recall-history skill](crates/anycontext/skills/recall-history/SKILL.md) tells the agent to check local sessions,
+look for later corrections and cite the original turn. Each tool decides when to load a skill.
+You can also run the search directly.
+
 Use `session search --ranked` when you remember the topic but cannot recall the exact phrase.
 It scores partial matches using word rarity, proximity and nearby replies.
 It searches local transcripts without a database, model download or persistent index.
@@ -135,6 +141,19 @@ To collect every prompt, use `session search --prompts --limit all --hits all --
 Narrow the dates or project first if the output is large.
 With `--archived`, it keeps the newest snapshot when revision records prove a common origin.
 Literal search still includes older versions. See the [retrieval benchmarks](benchmarks/README.md).
+
+For older chats saved as Markdown, run a separate search.
+
+```sh
+anycontext session search --history "rollout policy" --ranked --scan all --format json
+```
+
+This reads local exports in `~/.agents/sessions/history/` under `claude-code`, `codex`, `claude-code-cloud`, `claude-ai` and `chatgpt`.
+Each file needs a title, creation date, conversation ID and timestamped speaker headings.
+Times without offsets use local time unless the export specifies UTC.
+Search skips raw folders, indexes and symlinks. It combines identical copies from the same source.
+Check the source before using the returned `export_command` to read a specific document.
+Saved chats are read-only and cannot launch a live session.
 
 The CLI accepts `sessions` as an alias for `session`.
 In JSON, `session list` returns an array with `tool_slug`. Search returns an object with `results[].tool`.
@@ -394,11 +413,12 @@ anycontext ships its own usage skills, compiled into the binary and sourced from
 
 | Skill | Teaches |
 | --- | --- |
+| [`recall-history`](crates/anycontext/skills/recall-history/SKILL.md) | how to recover earlier decisions, requests, preferences and unfinished work |
 | [`anycontext`](crates/anycontext/skills/anycontext/SKILL.md) | when and how to drive the CLI |
 | [`resource-conventions`](crates/anycontext/skills/resource-conventions/SKILL.md) | where every resource lives and what format it uses |
 
 ```sh
-anycontext bootstrap              # write both into ~/.agents/skills and link them everywhere
+anycontext bootstrap              # install all three skills for detected tools
 anycontext bootstrap --tools claude-code,codex
 ```
 

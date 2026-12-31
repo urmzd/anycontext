@@ -152,7 +152,7 @@ fn references(root: &Path, topic: &str) -> Result<Vec<Reference>> {
         hits_per_session: 1,
         ..Default::default()
     };
-    let report = search::search_scoped(&query, false, |meta| {
+    let report = search::search_scoped(&query, search::Corpus::Live, |meta| {
         meta.cwd.as_deref().is_some_and(|cwd| {
             let dir = Path::new(cwd);
             dir.is_absolute() && dir.canonicalize().is_ok_and(|p| p.starts_with(root))

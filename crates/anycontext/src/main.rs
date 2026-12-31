@@ -141,11 +141,16 @@ fn main() -> color_eyre::Result<()> {
         .install()?;
     let cli = Cli::parse();
     warn_if_invoked_by_old_name();
-    // Local guidance commands never need to create or migrate the shared store.
+    // Looking up past work must also work from a read-only agent session.
+    // Neither local guidance nor session reads need to initialize the store.
     if !matches!(
         cli.command,
         Some(Command::Project {
             action: ProjectAction::Init { .. } | ProjectAction::Check { .. }
+        }) | Some(Command::Session {
+            action: SessionAction::Search { .. }
+                | SessionAction::List { .. }
+                | SessionAction::Export { .. }
         })
     ) {
         config::ensure_dirs()?;
@@ -390,6 +395,7 @@ fn main() -> color_eyre::Result<()> {
             }
             SessionAction::Search {
                 archived,
+                history,
                 query,
                 prompts,
                 roles,
@@ -437,28 +443,44 @@ fn main() -> color_eyre::Result<()> {
                     full,
                     scan: scan.unwrap_or_else(|| limit.max(500)),
                 };
-                let report = session::search::search(&q, archived)?;
+                use session::search::Corpus;
+                let corpus = if history {
+                    Corpus::History
+                } else if archived {
+                    Corpus::Archive
+                } else {
+                    Corpus::Live
+                };
+                let report = session::search::search(&q, corpus)?;
                 session::search::print_report(&report, cli.format == OutputFormat::Json)?;
             }
             SessionAction::Export {
                 archived,
+                history,
                 source,
                 id,
                 last,
                 output,
             } => {
-                let adapter = session::get_adapter(&source)?;
-                let sess = if archived {
-                    session::archive::load(adapter.tool_slug(), id.as_deref().unwrap_or_default())?
-                } else if last {
-                    adapter.latest_session()?
-                } else if let Some(id) = id {
-                    adapter.load_session(&id)?
+                let sess = if history {
+                    session::history::export(&source, id.as_deref().unwrap_or_default())?
                 } else {
-                    return Err(error::AppError::Other(
-                        "Provide a session ID or use --last".into(),
-                    )
-                    .into());
+                    let adapter = session::get_adapter(&source)?;
+                    if archived {
+                        session::archive::load(
+                            adapter.tool_slug(),
+                            id.as_deref().unwrap_or_default(),
+                        )?
+                    } else if last {
+                        adapter.latest_session()?
+                    } else if let Some(id) = id {
+                        adapter.load_session(&id)?
+                    } else {
+                        return Err(error::AppError::Other(
+                            "Provide a session ID or use --last".into(),
+                        )
+                        .into());
+                    }
                 };
                 let markdown = || session::render::render_markdown(&sess);
                 let json = cli.format == OutputFormat::Json;
