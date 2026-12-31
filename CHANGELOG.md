@@ -1,5 +1,20 @@
 # Changelog
 
+<!-- sr:release 0.24.0 -->
+## 0.24.0 (2026-12-31)
+
+### Features
+
+- **session**: retrieve prior decisions from local conversations (#50) ([4822890](https://github.com/urmzd/anycontext/commit/48228909c474656568520989266e2b4929c02a88))
+
+### Misc
+
+- list all nine tools that MCP servers are written to (#49) ([2cd3b2e](https://github.com/urmzd/anycontext/commit/2cd3b2ee51ab80fa5a0cede97171356d7ad8fee1))
+- clarify adoption and tracked link repair (#47) ([3fa8bf7](https://github.com/urmzd/anycontext/commit/3fa8bf75ca6ec6d8605a19384dd4ca1f5737df5e))
+
+[Full Changelog](https://github.com/urmzd/anycontext/compare/v0.23.0...v0.24.0)
+
+
 <!-- sr:release 0.23.0 -->
 ## 0.23.0 (2026-12-22)
 
