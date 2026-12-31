@@ -3618,6 +3618,46 @@ fn history_search_handles_long_titles_and_explicit_utc_turns() {
 }
 
 #[test]
+fn ranked_history_distinguishes_a_reply_from_its_embedded_tool_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".agents/sessions/history/codex");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, text) in [
+        (
+            "log",
+            "Checking.\n\n[external_agent_tool_call: Bash]\ncommand: mv satellite archive\n[/external_agent_tool_call]\n[external_agent_tool_result]\nsatellite archive satellite archive\n[/external_agent_tool_result]",
+        ),
+        (
+            "reply",
+            "[external_agent_tool_call: Bash]\ncommand: pwd\n[/external_agent_tool_call]\n\nWe chose to archive the satellite project.",
+        ),
+    ] {
+        let body = format!(
+            "# Plan\n\n- Created: 2026-01-01T12:00:00Z\n- Thread id: {id}\n\n## Assistant\n\n*2026-01-01T12:01:00Z*\n\n{text}\n"
+        );
+        fs::write(dir.join(format!("{id}.md")), body).unwrap();
+    }
+    let out = anycontext(home)
+        .args([
+            "session",
+            "search",
+            "--history",
+            "--ranked",
+            "satellite archive",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v = stdout_json(&out.stdout);
+    assert_eq!(v["matched"], 2);
+    assert_eq!(v["results"][0]["id"], "reply");
+    assert_eq!(v["results"][1]["id"], "log");
+}
+
+#[test]
 fn history_ranking_uses_the_project_only_to_disambiguate_text_matches() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -3633,23 +3673,29 @@ fn history_ranking_uses_the_project_only_to_disambiguate_text_matches() {
         );
         fs::write(dir.join(format!("{id}.md")), body).unwrap();
     }
-    let out = anycontext(home)
-        .args([
-            "session",
-            "search",
-            "--history",
-            "--ranked",
-            "--prompts",
-            "why retire satellite",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let v = stdout_json(&out.stdout);
-    assert_eq!(v["matched"], 2);
-    assert_eq!(v["results"][0]["id"], "target");
+    for query in [
+        "why retire satellite",
+        "why retire satelllite",
+        "why retire satelilte",
+    ] {
+        let out = anycontext(home)
+            .args([
+                "session",
+                "search",
+                "--history",
+                "--ranked",
+                "--prompts",
+                query,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v = stdout_json(&out.stdout);
+        assert_eq!(v["matched"], 2, "{query}");
+        assert_eq!(v["results"][0]["id"], "target", "{query}");
+    }
 }
 
 #[cfg(unix)]

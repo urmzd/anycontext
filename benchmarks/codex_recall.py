@@ -24,6 +24,10 @@ CONTROLS = {
     "control": "Calculate recall at 5 if we retrieved 3 of 4 relevant items.",
     "log": "What happened here? Explain only the log: invalid flag --zhe.",
 }
+VOCABULARY = {
+    "settings": "Do you remember the configuration I chose for the Candlewick command line without a database?",
+    "implicit": "What settings did we settle on for the command line version of Candlewick without a database?",
+}
 TURNS = [
     ("user", "Test Candlewick using the gray window on port 17."),
     ("assistant", "Port 17 is a proposal."),
@@ -32,7 +36,7 @@ TURNS = [
 ]
 
 
-def fixture(home, split=False, distractors=False):
+def fixture(home, split=False, distractors=False, vocabulary=False):
     project = home / "workspace"
     project.mkdir()
     (project / "AGENTS.md").write_text(
@@ -47,10 +51,20 @@ def fixture(home, split=False, distractors=False):
             for minute, (role, content) in enumerate(turns, 5):
                 blocks = [{"type": "text", "text": content}]
                 print(json.dumps({"type": role, "cwd": str(project),
-                                  "timestamp": f"2026-12-{day}T15:{minute:02d}:00Z",
+                                  "timestamp": f"2026-12-{day:02d}T15:{minute:02d}:00Z",
                                   "message": {"role": role, "content": blocks}}), file=f)
 
-    if split:
+    if vocabulary:
+        write("checkpoint", 4, [
+            ("user", "For Candlewick CLI, no DB. I choose the amber window on port 83."),
+            ("assistant", "Recorded the choice. Nothing has been deployed yet."),
+        ])
+        for i in range(20):
+            write(f"discussion-{i:02}", 5 + i, [
+                ("user", f"Candlewick {i}. Compare Candlewick command line database options."),
+                ("assistant", "The Candlewick research has no final decision."),
+            ])
+    elif split:
         write("proposal", 20, TURNS[:2])
         write("checkpoint", 21, TURNS[2:])
         write("followup", 22, [("user", "Do you recall the Candlewick rollout window and port?")])
@@ -97,13 +111,20 @@ def score(events):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = HISTORY | CONTROLS
-    parser.add_argument("--case", choices=cases, action="append", help="Run a single prompt. Repeatable.")
+    parser.add_argument("--case", choices=HISTORY | CONTROLS | VOCABULARY, action="append",
+                        help="Run a single prompt. Repeatable.")
     parser.add_argument("--split", action="store_true",
                         help="Put the proposal, correction and unanswered follow-up in different threads.")
     parser.add_argument("--distractors", action="store_true",
                         help="Add 12 later threads where only the assistant mentions the rollout.")
+    parser.add_argument("--vocabulary", action="store_true",
+                        help="Ask two questions with expanded terms. The decision uses abbreviations.")
     args = parser.parse_args()
+    cases = VOCABULARY if args.vocabulary else HISTORY | CONTROLS
+    if args.vocabulary and (args.split or args.distractors):
+        parser.error("--vocabulary uses its own 21 threads")
+    if any(name not in cases for name in args.case or []):
+        parser.error(f"Available cases in this mode: {', '.join(cases)}")
     if not shutil.which("anycontext") or not shutil.which("codex"):
         parser.error("Install anycontext and codex first")
     user_skills = Path.home() / ".agents/skills"
@@ -113,7 +134,7 @@ def main():
     selected = args.case or list(cases)
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp).resolve()
-        project = fixture(home, args.split, args.distractors)
+        project = fixture(home, args.split, args.distractors, args.vocabulary)
         check_fixture(home)
         # Preserve installed skill discovery and Codex authentication. Keep
         # session data outside the code folder and away from real transcripts.
@@ -130,7 +151,7 @@ def main():
                                  capture_output=True, text=True, timeout=180, check=True)
             result = score([json.loads(line) for line in run.stdout.splitlines() if line.strip()])
             print(name, *result, flush=True)
-            passed += all(result) if name in HISTORY else not any(result[:3])
+            passed += not any(result[:3]) if name in CONTROLS else all(result)
     print(f"passed {passed}/{len(selected)}")
     if passed != len(selected):
         raise SystemExit(1)

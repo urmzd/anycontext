@@ -20,6 +20,14 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+// A saved reply can contain prose on both sides of a tool transcript.
+// Check the markers around the best matching passage.
+fn in_tool_log(text: &str, at: usize) -> bool {
+    text[..at]
+        .rsplit_once("[external_agent_tool_")
+        .is_some_and(|(_, tail)| !tail.contains("[/external_agent_tool_"))
+}
+
 // Avoid treating question boilerplate as evidence. Keep negation, numbers,
 // short identifiers and non-English words.
 fn filler(s: &str) -> bool {
@@ -43,6 +51,7 @@ fn stem(word: &str) -> &str {
 // Long prompts often contain pasted terminal output or entire transcripts.
 // Keep those searchable, but do not use them as evidence of a new preference.
 const MAX_PROMPT_WORDS: usize = 256;
+const TYPO_WEIGHT: f64 = 0.4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
@@ -179,7 +188,7 @@ impl Ranker {
                     } else if word.len() >= 7
                         && let Some(&i) = self.variants.get(word)
                     {
-                        (i, 0.4)
+                        (i, TYPO_WEIGHT)
                     } else {
                         continue;
                     };
@@ -221,12 +230,15 @@ impl Ranker {
                     .nth(start)
                     .map_or(0, |(i, _)| i);
                 let proximity = mask.count_ones() as f64 / span as f64;
+                let imported_tool =
+                    kind == "text" && (body.contains("<bash-input>") || in_tool_log(&line, at));
                 let prompt = if first_prompt == Some(index) && kind == "text" {
                     1.25
                 } else {
                     1.
                 };
-                let confidence = 0.4 + 0.6 * exact.count_ones() as f64 / mask.count_ones() as f64;
+                let confidence = TYPO_WEIGHT
+                    + (1. - TYPO_WEIGHT) * exact.count_ones() as f64 / mask.count_ones() as f64;
                 // A final answer is usually more useful than a progress log.
                 // Do not consult excluded messages for role-specific searches.
                 let conclusion = if kind == "text"
@@ -242,7 +254,7 @@ impl Ranker {
                     1.
                 };
                 let quality = confidence
-                    * weight
+                    * if imported_tool { 0.25 } else { weight }
                     * prompt
                     * (1. + 0.25 * proximity + if phrase { 0.6 } else { 0. })
                     / (1. + (length as f64 / 150.).ln_1p() * 0.25);
@@ -265,9 +277,7 @@ impl Ranker {
                         length,
                         score: 0.,
                         conclusion,
-                        imported_tool: kind == "text"
-                            && (body.contains("<bash-input>")
-                                || body.starts_with("[external_agent_tool_")),
+                        imported_tool,
                         message: MessageMatch {
                             index,
                             role: message.role,
@@ -296,8 +306,8 @@ impl Ranker {
             .and_then(|s| s.to_str());
         let mut strengths = [0.0f64; 64];
         for (value, weight) in [
-            (result.project.as_deref(), 1.5),
-            (folder, 1.5),
+            (result.project.as_deref(), 2.),
+            (folder, 2.),
             (result.summary.as_deref(), 0.65),
         ] {
             let Some(value) = value else { continue };
@@ -309,8 +319,13 @@ impl Ranker {
                 &lower
             };
             for word in words(value).take(40) {
-                if let Some(&i) = self.terms.get(stem(word)) {
+                let word = stem(word);
+                if let Some(&i) = self.terms.get(word) {
                     strengths[i] = strengths[i].max(weight);
+                } else if let Some(&i) = self.variants.get(word) {
+                    // A name contributes once, like a passage. Apply the same
+                    // confidence scaling as the passage score.
+                    strengths[i] = strengths[i].max(weight * TYPO_WEIGHT.sqrt());
                 }
             }
         }

@@ -38,7 +38,8 @@ It points session discovery at a temporary home. It disables memory reads, web s
 Run `python3 benchmarks/codex_recall.py --case happened` for one prompt. Omit `--case happened` to run all twelve.
 Add `--split` to store the proposal, correction and an unanswered follow-up in three separate threads.
 Use `--split --distractors --case remember` to add twelve newer threads where only the assistant mentions the rollout.
-The runner checks that search can read both the user's correction and the assistant's reply before calling Codex.
+Run `python3 benchmarks/codex_recall.py --vocabulary` separately to test alternate wording with twenty competing discussions.
+The runner checks that search can read both the user's choice and the assistant's reply before calling Codex.
 
 In the initial ten history trials, Codex opened the skill, ran search, returned the fixture ID and answered with the corrected choice.
 On a repeat of “what happened here?” it read the transcript directly and skipped the CLI.
@@ -72,6 +73,19 @@ Run `anycontext session search` first, even when the user never names a tool.
 Resolve “here” from the current project. Check the original turn and later corrections.
 Respect source limits. If the skill or CLI is unavailable, check the permitted history directly and report the gap.
 ```
+
+### Alternate wording
+
+The two vocabulary questions say “command line” and “database”. The source says “CLI” and “DB”.
+Twenty later comparisons repeat the expanded terms without recording a choice.
+Both full questions and the project name alone missed the decision in the first eight sessions and sixteen root threads.
+Searching for `Candlewick CLI DB` returned it first.
+
+Before the retry guidance, Codex answered both questions correctly but neither search showed the source ID.
+Both trials read transcript files directly. After the change, both first searches still missed.
+One retry widened the prompt search. The other also used “CLI”.
+Both returned the source ID through Anycontext and gave the right answer.
+A second run with the revised guidance also passed both questions. Model behavior can vary.
 
 ## Corrections and archive consolidation
 
@@ -175,6 +189,8 @@ The literal baseline found zero labeled messages on both sets using the full que
 The main gap is finding the user's decision in a long coding session.
 A short answer may share no words with the query. Ranked retrieval still needs lexical evidence.
 It accepts up to 64 distinct content words. It handles simple plurals and some typing errors in long English words.
+The same spelling variants can help rank a matching project folder. A folder name alone cannot create a hit.
+Saved tool logs stay searchable. A match inside a marked tool call has less weight than a match in the surrounding reply.
 Use literal search for punctuation, exact identifiers or historical snapshots.
 
 ## Reproduce

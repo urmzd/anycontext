@@ -166,6 +166,7 @@ For the user's wording, add `--prompts`. This excludes child agents and known co
 For answers, leave the role open. Use `--role user` when child agents also matter.
 For decisions buried in long threads, use `--limit 8 --hits 6` and inspect the matched turns.
 If you still lack the original request, repeat the ranked search with `--prompts --limit 16 --hits 2`.
+If results repeat, keep the project name and try a synonym or abbreviation. Keep each `id` with its `first_prompt` and `matches`.
 The scan limit defaults to the larger of 500 and `--limit`. An explicit `--scan` takes priority.
 If `truncated` is true, check the limit and scan budget before reporting a miss.
 Use `--scan all` with ranked queries to include older threads.
