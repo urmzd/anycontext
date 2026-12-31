@@ -125,11 +125,14 @@ Run `anycontext bootstrap` and open a fresh chat in your coding tool.
 Ask “Do you remember why we changed the rollout policy?” or “What happened here?”
 The [recall-history skill](crates/anycontext/skills/recall-history/SKILL.md) tells the agent to check local sessions,
 look for later corrections and cite the original turn. Each tool decides when to load a skill.
+If the tool skips history requests, add the [tested recall rule](benchmarks/README.md#host-instructions) to its instructions.
 You can also run the search directly.
 
 Use `session search --ranked` when you remember the topic but cannot recall the exact phrase.
 It scores partial matches using word rarity, proximity and nearby replies.
 It searches local transcripts without a database, model download or persistent index.
+When similar threads in the same project disagree, ranking can favor a later user correction.
+Include "original" to ask for the earlier choice. Check both turns before relying on a change.
 Use `--prompts` for user text in root sessions. It skips known context and tool wrappers.
 Use `--role user` to include user messages in agent threads.
 Read the matched passage before treating it as a decision.

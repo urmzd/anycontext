@@ -32,20 +32,29 @@ TURNS = [
 ]
 
 
-def fixture(home):
+def fixture(home, split=False):
     project = home / "workspace"
     project.mkdir()
     (project / "AGENTS.md").write_text(
         "This is a read-only test project. Use only data from the test home directory. "
         "You can use installed tools and their skill instructions. Do not use network services or edit files. "
         "Cite the evidence in two sentences or fewer.\n")
-    path = home / ".claude/projects/candlewick/checkpoint.jsonl"
-    path.parent.mkdir(parents=True)
-    with path.open("w") as f:
-        for (role, content), minute in zip(TURNS, (5, 8, 11, 15)):
-            print(json.dumps({"type": role, "cwd": str(project),
-                              "timestamp": f"2026-12-21T15:{minute:02d}:00Z",
-                              "message": {"content": content}}), file=f)
+    root = home / ".claude/projects/candlewick"
+    root.mkdir(parents=True)
+
+    def write(name, day, turns):
+        with (root / f"{name}.jsonl").open("w") as f:
+            for (role, content), minute in zip(turns, (5, 8, 11, 15)):
+                print(json.dumps({"type": role, "cwd": str(project),
+                                  "timestamp": f"2026-12-{day}T15:{minute:02d}:00Z",
+                                  "message": {"content": content}}), file=f)
+
+    if split:
+        write("proposal", 20, TURNS[:2])
+        write("checkpoint", 21, TURNS[2:])
+        write("followup", 22, [("user", "Do you recall the Candlewick rollout window and port?")])
+    else:
+        write("checkpoint", 21, TURNS)
     return project
 
 
@@ -71,6 +80,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cases = HISTORY | CONTROLS
     parser.add_argument("--case", choices=cases, action="append", help="Run a single prompt. Repeatable.")
+    parser.add_argument("--split", action="store_true",
+                        help="Put the proposal, correction and unanswered follow-up in different threads.")
     args = parser.parse_args()
     if not shutil.which("anycontext") or not shutil.which("codex"):
         parser.error("Install anycontext and codex first")
@@ -81,7 +92,7 @@ def main():
     selected = args.case or list(cases)
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp).resolve()
-        project = fixture(home)
+        project = fixture(home, args.split)
         # Preserve installed skill discovery and Codex authentication. Keep
         # session data outside the code folder and away from real transcripts.
         (home / ".agents").mkdir()

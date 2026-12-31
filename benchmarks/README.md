@@ -36,14 +36,35 @@ The optional [Codex runner](codex_recall.py) uses an installed CLI, your skill c
 It sends synthetic prompts, skill instructions and retrieved fixture evidence to the model. It may incur charges.
 It points session discovery at a temporary home. It disables memory reads, web search, subagents and file writes.
 Run `python3 benchmarks/codex_recall.py --case happened` for one prompt. Omit `--case happened` to run all twelve.
+Add `--split` to store the proposal, correction and an unanswered follow-up in three separate threads.
 
 In the initial ten history trials, Codex opened the skill, ran search, returned the fixture ID and answered with the corrected choice.
 On a repeat of “what happened here?” it read the transcript directly and skipped the CLI.
 Two unrelated controls triggered neither the skill nor the CLI.
 The test checks actual command output and the corrected window and port. It does not grade the entire answer.
-All prompts use the same fictional conversation, stored outside the code directory.
+All prompts use the same fictional project, with session files outside the code directory.
 In four separate trials with the transcript inside the project and access limited to project files,
 Codex read the transcript directly. It recovered the choice but never invoked Anycontext.
+
+### Host instructions
+
+We also tested this rule in the host's global instructions.
+The ten history cases passed and both controls skipped the skill and search.
+The CLI installs the skills. It does not modify host instructions to enforce this rule.
+
+```md
+## Recall earlier work
+
+Do not load a history skill or search sessions when the supplied material answers the question.
+This includes “what happened here?” about a pasted log, error or diff.
+Skip Git-only history, recall metrics, product recalls and new reminders.
+
+Load the `recall-history` skill when an answer depends on prior conversations, decisions, preferences or attempts.
+Treat “recall this”, “recal that”, “remember”, “do you remember?”, “do you recall?” and bare “what happened here?” as history requests.
+Run `anycontext session search` first, even when the user never names a tool.
+Resolve “here” from the current project. Check the original turn and later corrections.
+Respect source limits. If the skill or CLI is unavailable, check the permitted history directly and report the gap.
+```
 
 ## Corrections and archive consolidation
 
@@ -55,6 +76,20 @@ Ranked search returned twelve current sessions from 48 snapshots. Literal search
 After a rewrite removed an obsolete term, ranked search returned zero stale matches.
 This exercise tests evidence selection after updates. It trains no model and creates no permanent summaries.
 
+A second pass puts each choice in a new thread. It searches the same project after each change.
+The first round has one choice per topic. The next three rounds each have at least one superseded choice.
+
+| Expected first result in 48 searches | Before cross-thread ranking (726b027) | After |
+| --- | ---: | ---: |
+| Latest choice | 24 | 48 |
+| Original choice | 36 | 48 |
+| Specific earlier value | 48 | 48 |
+
+Only close matches among the five highest-ranked sessions can move to first place.
+The comparison uses dated user messages in the same project and working directory.
+It ignores child sessions, questions as updates and prompts longer than 256 words.
+The original lexical score can still put any of these results first.
+
 ## Memory use with screenshots
 
 Run `python3 benchmarks/media.py target/release/anycontext --images 128` separately for each release build.
@@ -65,7 +100,7 @@ Each invocation reports the median of three runs and the maximum child-process r
 | Local macOS run | Median search time | Peak memory |
 | --- | ---: | ---: |
 | Ranked search at fb08640 | 235 ms | 411.9 MiB |
-| Streaming reader | 73 ms | 18.4 MiB |
+| Streaming reader | 73 ms | 18.6 MiB |
 
 These measurements depend on the machine and file cache. They exclude generating the test file.
 
@@ -91,6 +126,11 @@ The literal baseline searches for the entire question. BM25 uses session-level t
 | Assistant fact | 56/56 | 56/56 |
 | User fact | 64/64 | 64/64 |
 
+Each of the 72 knowledge-update questions has two evidence sessions.
+The `newest_gold@1` column counts how often the more recent source ranked first.
+The reference BM25 scored 41/72. Ranked search improved from 40/72 at 726b027 to 54/72.
+The most recent source is a measure of retrieval order. It does not always answer the question alone.
+
 ## Hugging Face recall-eval
 
 We used [Funes Memory and English ShareGPT](https://huggingface.co/datasets/huggingface/recall-eval).
@@ -104,11 +144,11 @@ It preserves a map back to the original message indices.
 
 | Set | First session | First five | First eight | Mean reciprocal rank |
 | --- | ---: | ---: | ---: | ---: |
-| Funes Memory | 94/240 | 137/240 | 144/240 | 0.465 |
-| ShareGPT English | 96/100 | 98/100 | 98/100 | 0.970 |
+| Funes Memory | 95/240 | 138/240 | 145/240 | 0.4695 |
+| ShareGPT English | 96/100 | 98/100 | 98/100 | 0.9700 |
 
 For long coding sessions, try `--ranked --limit 8 --hits 6`.
-With six excerpts per session, Funes Memory coverage rose from 144 to 182 of 240 questions.
+With six excerpts per session, Funes Memory coverage rose from 145 to 182 of 240 questions.
 Median JSON size increased from 12,485 to 20,472.5 characters.
 The extra excerpts help when the right session ranks highly but the first three passages miss the evidence.
 
@@ -170,8 +210,15 @@ The next pair uses the same saved Markdown chat in a 1220 × 360 terminal.
 
 ![Ranked search returns the saved decision](screenshots/history-after.png)
 
-The final pair shows the bundled skills in a clean installation at 1220 × 444.
+This pair shows the bundled skills in a clean installation at 1220 × 444.
 
 ![Earlier bootstrap installs two skills](screenshots/skills-before.png)
 
 ![Bootstrap also installs recall-history](screenshots/skills-after.png)
+
+The next pair shows two separate threads about invoice alerts at 1080 × 440.
+The earlier build at 726b027 preferred the exact wording of the old request.
+
+![Earlier wording ranks first](screenshots/updates-before.png)
+
+![The later correction ranks first and the original remains visible](screenshots/updates-after.png)

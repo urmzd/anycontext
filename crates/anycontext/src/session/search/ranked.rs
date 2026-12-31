@@ -4,6 +4,7 @@ use super::{
     MessageMatch, RoleIR, SearchQuery, SearchResult, SessionIR, block_text, collapse, excerpt,
 };
 use crate::error::{AppError, Result};
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
 pub(super) struct Ranker {
@@ -36,6 +37,41 @@ fn stem(word: &str) -> &str {
         word.strip_suffix('s').unwrap_or(word)
     } else {
         word
+    }
+}
+
+// Long prompts often contain pasted terminal output or entire transcripts.
+// Keep those searchable, but do not use them as evidence of a new preference.
+const MAX_PROMPT_WORDS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Question,
+    Revision,
+    Other,
+}
+
+// A question alone does not change a choice. Keep statements followed by a
+// question eligible. These hints only break ties between relevant sources.
+fn prompt_kind(text: &str) -> PromptKind {
+    let s = text.trim();
+    if s.starts_with("recall ")
+        || s.starts_with("recal ")
+        || s.starts_with("do you remember")
+        || s.starts_with("do you recall")
+        || s.strip_suffix(['?', '？'])
+            .is_some_and(|body| !body.contains(['.', '!', '。', '！']))
+    {
+        PromptKind::Question
+    } else if s.starts_with("correction")
+        || s.contains("changed my mind")
+        || s.contains("from now on")
+        || s.contains("no longer")
+        || words(s).any(|w| w == "instead")
+    {
+        PromptKind::Revision
+    } else {
+        PromptKind::Other
     }
 }
 
@@ -214,6 +250,14 @@ impl Ranker {
                     quality * mask.count_ones() as f64 > b.quality * b.mask.count_ones() as f64
                 }) {
                     best = Some(Hit {
+                        prompt_kind: if message.role == RoleIR::User
+                            && kind == "text"
+                            && length <= MAX_PROMPT_WORDS
+                        {
+                            prompt_kind(body)
+                        } else {
+                            PromptKind::Other
+                        },
                         opening: first_prompt == Some(index) && kind == "text",
                         mask,
                         quality,
@@ -307,9 +351,8 @@ impl Ranker {
         let mut scored = Vec::new();
         for (mut result, mut e) in candidates {
             let score = e.rank(&idf, &weights);
-            if self.recent_prompts {
-                e.prefer_recent(&idf);
-            }
+            e.prefer_prompt(&idf, self.recent_prompts);
+            let prompt = e.dated_prompt();
             // Child agents often repeat the parent request verbatim.
             let origin = if result.lineage.is_child() { 0.5 } else { 1. };
             let relevance = origin * (score + self.context_score(&result, &idf));
@@ -319,19 +362,105 @@ impl Ranker {
                 .take(q.hits_per_session)
                 .map(|h| h.message)
                 .collect();
-            scored.push((relevance, result));
+            scored.push(Candidate {
+                relevance,
+                result,
+                prompt,
+            });
         }
-        scored.sort_by(|(a, x), (b, y)| {
-            b.total_cmp(a)
+        scored.sort_by(|a, b| {
+            let (x, y) = (&a.result, &b.result);
+            b.relevance
+                .total_cmp(&a.relevance)
                 .then(y.started_at.cmp(&x.started_at))
                 .then(x.tool.cmp(&y.tool))
                 .then(x.id.cmp(&y.id))
         });
-        scored.into_iter().take(q.limit).map(|(_, r)| r).collect()
+        prefer_dated_prompt(&mut scored, &idf, self.recent_prompts);
+        scored.into_iter().take(q.limit).map(|c| c.result).collect()
     }
 }
 
+struct Candidate {
+    relevance: f64,
+    result: SearchResult,
+    prompt: Option<DatedPrompt>,
+}
+
+struct DatedPrompt {
+    primary: bool,
+    question: bool,
+    at: DateTime<Utc>,
+    mask: u64,
+}
+
+fn comparable(original: u64, other: u64, idf: &[f64], ratio: f64) -> bool {
+    let common = original & other;
+    let coverage = |mask: u64| {
+        idf.iter()
+            .enumerate()
+            .filter_map(|(i, value)| (mask & (1 << i) != 0).then_some(*value))
+            .sum::<f64>()
+    };
+    common.count_ones() >= 2 && coverage(common) >= ratio * coverage(original)
+}
+
+// A later correction can be in another thread. Break close ties using the
+// speaker's timestamp, not the start time of a potentially long session.
+// Only reorder the top five and keep every competing source available.
+fn prefer_dated_prompt(scored: &mut [Candidate], idf: &[f64], recent: bool) {
+    let Some(first) = scored.first() else { return };
+    let Some(anchor) = first.prompt.as_ref() else {
+        return;
+    };
+    let scope = &first.result;
+    if scope.lineage.is_child() || (scope.cwd.is_none() && scope.project.is_none()) {
+        return;
+    }
+    let mut best = 0;
+    let mut at = anchor.at;
+    for (i, c) in scored.iter().take(5).enumerate().skip(1) {
+        let Some(other) = &c.prompt else { continue };
+        if c.result.lineage.is_child()
+            || c.result.cwd != scope.cwd
+            || c.result.project != scope.project
+        {
+            continue;
+        }
+        // An incidental follow-up should not supersede the original task.
+        // Opening requests can express an update with fewer repeated words.
+        if other.at == anchor.at || other.question || (anchor.primary && !other.primary) {
+            continue;
+        }
+        let minimum = if anchor.primary && other.primary {
+            2. / 3.
+        } else {
+            0.8
+        };
+        if c.relevance < first.relevance * minimum {
+            continue;
+        }
+        let same_terms = anchor.mask == other.mask;
+        // Rare names alone can outweigh the rest of a specific request.
+        // Require both enough topic words and enough of their combined weight.
+        let shared = (anchor.mask & other.mask).count_ones();
+        if (!recent && !same_terms) || shared * 3 < anchor.mask.count_ones() * 2 {
+            continue;
+        }
+        if !(anchor.question && same_terms) && !comparable(anchor.mask, other.mask, idf, 2. / 3.) {
+            continue;
+        }
+        let better_date = if recent { other.at > at } else { other.at < at };
+        if better_date || (best == 0 && anchor.question) {
+            best = i;
+            at = other.at;
+        }
+    }
+    scored[..=best].rotate_right(1);
+}
+
 struct Hit {
+    prompt_kind: PromptKind,
     opening: bool,
     mask: u64,
     quality: f64,
@@ -341,6 +470,12 @@ struct Hit {
     imported_tool: bool,
     tf: Box<[u8]>,
     message: MessageMatch,
+}
+
+impl Hit {
+    fn direct_prompt(&self) -> bool {
+        self.message.role == RoleIR::User && self.message.kind == "text" && !self.imported_tool
+    }
 }
 
 pub(super) struct Evidence {
@@ -432,9 +567,7 @@ impl Evidence {
         // Retain the top two results and surface a competitive primary source.
         if self.hits.len() > 3
             && (self.progress || self.hits.iter().any(|h| h.imported_tool))
-            && let Some(i) = self.hits.iter().position(|h| {
-                h.message.role == RoleIR::User && h.message.kind == "text" && !h.imported_tool
-            })
+            && let Some(i) = self.hits.iter().position(Hit::direct_prompt)
             && i > 2
             && self.hits[i].score >= 0.25 * self.hits[0].score
         {
@@ -444,37 +577,49 @@ impl Evidence {
         session + best + 0.15 * self.hits[0].score + 0.8 * opening
     }
 
+    // Ignore bulk pastes and incidental mentions for chronological tie-breaking.
+    // Keep the evidence and result order independent of the excerpt budget.
+    fn dated_prompt(&self) -> Option<DatedPrompt> {
+        let h = self.hits.iter().take(3).find(|h| h.direct_prompt())?;
+        if h.length > MAX_PROMPT_WORDS {
+            return None;
+        }
+        Some(DatedPrompt {
+            primary: h.opening || h.prompt_kind == PromptKind::Revision,
+            question: h.prompt_kind == PromptKind::Question,
+            at: h.message.timestamp?,
+            mask: h.mask,
+        })
+    }
+
     // A later preference often reuses the same topic words without repeating
     // the whole question. Break close ties in favor of the newer statement.
     // Preserve specific searches when an update drops a distinctive term.
-    fn prefer_recent(&mut self, idf: &[f64]) {
+    fn prefer_prompt(&mut self, idf: &[f64], recent: bool) {
         let first = &self.hits[0];
-        if first.message.role != RoleIR::User || first.mask.count_ones() < 2 || first.imported_tool
+        if !first.direct_prompt() || first.mask.count_ones() < 2 || first.length > MAX_PROMPT_WORDS
         {
             return;
         }
-        let coverage = |mask: u64| {
-            idf.iter()
-                .enumerate()
-                .filter_map(|(i, value)| (mask & (1 << i) != 0).then_some(*value))
-                .sum::<f64>()
-        };
-        let minimum = 0.85 * coverage(first.mask);
-        let newer = self
+        let preferred = self
             .hits
             .iter()
             .enumerate()
             .take_while(|(_, h)| h.score >= first.score * 0.7)
             .filter(|(_, h)| {
-                h.message.index > first.message.index
-                    && h.message.role == RoleIR::User
-                    && h.message.kind == "text"
-                    && !h.imported_tool
-                    && (h.mask & first.mask).count_ones() >= 2
-                    && coverage(h.mask & first.mask) >= minimum
+                h.direct_prompt()
+                    && h.length <= MAX_PROMPT_WORDS
+                    && h.prompt_kind != PromptKind::Question
+                    && comparable(first.mask, h.mask, idf, 0.85)
             })
-            .max_by_key(|(_, h)| h.message.index);
-        if let Some((i, _)) = newer {
+            .max_by_key(|(_, h)| {
+                if recent {
+                    h.message.index
+                } else {
+                    usize::MAX - h.message.index
+                }
+            });
+        if let Some((i, _)) = preferred {
             self.hits[..=i].rotate_right(1);
         }
     }

@@ -3769,6 +3769,109 @@ fn ranked_prompts_break_ties_with_later_corrections_and_keep_specific_matches() 
 }
 
 #[test]
+fn ranked_cross_thread_updates_respect_topic_dates_and_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let add = |id: &str, date: &str, cwd: &str, text: &str| {
+        let msg = serde_json::json!({
+            "type": "user", "cwd": cwd, "timestamp": format!("{date}T16:00:00Z"),
+            "message": {"content": text}
+        });
+        fs::write(dir.join(format!("{id}.jsonl")), format!("{msg}\n")).unwrap();
+    };
+    let top = |query: &str, flags: &[&str]| {
+        let out = anycontext(home)
+            .args([
+                "session", "search", query, "--ranked", "--format", "json", "--limit", "1",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let report = stdout_json(&out.stdout);
+        assert_eq!(report["truncated"], false);
+        report["results"][0]["id"].as_str().unwrap().to_owned()
+    };
+    add(
+        "original",
+        "2026-01-01",
+        "/demo",
+        "Send invoice alerts by mail.",
+    );
+    add(
+        "update",
+        "2026-01-03",
+        "/demo",
+        "For invoice notifications, use chat for alerts instead.",
+    );
+    for flags in [
+        &[][..],
+        &["--prompts"],
+        &["--role", "user"],
+        &["--hits", "0"],
+    ] {
+        assert_eq!(top("invoice alerts", flags), "update");
+        assert_eq!(top("original invoice alerts", flags), "original");
+        assert_eq!(top("mail invoice alerts", flags), "original");
+    }
+    assert_eq!(
+        top("invoice alerts", &["--until", "2026-01-02"]),
+        "original"
+    );
+    // A thread can start first and contain the most recent decision.
+    let change = fs::read_to_string(dir.join("update.jsonl")).unwrap();
+    add("update", "2025-12-20", "/demo", "Review billing.");
+    let intro = fs::read_to_string(dir.join("update.jsonl")).unwrap();
+    let second = |text: &str| {
+        let next = change.replace(
+            "For invoice notifications, use chat for alerts instead.",
+            text,
+        );
+        fs::write(dir.join("update.jsonl"), format!("{intro}{next}")).unwrap();
+        top("invoice alerts", &["--prompts"])
+    };
+    assert_eq!(second("Correction: send invoice alerts by chat."), "update");
+    assert_eq!(
+        second("I changed my mind. Invoice alerts should use chat."),
+        "update"
+    );
+    assert_eq!(
+        second("Maybe test invoice alerts by SMS someday."),
+        "original"
+    );
+    assert_eq!(second("What happened to the invoice alerts?"), "original");
+    fs::write(dir.join("update.jsonl"), change).unwrap();
+    add(
+        "other",
+        "2026-01-04",
+        "/other",
+        "For invoice notifications, use text for alerts instead.",
+    );
+    assert_eq!(top("invoice alerts", &[]), "update");
+    add(
+        "dump",
+        "2026-01-05",
+        "/demo",
+        &format!("invoice alerts {}", "pasted log ".repeat(5000)),
+    );
+    assert_eq!(top("invoice alerts", &[]), "update");
+    assert_eq!(top("invoice alerts", &["--project", "/other"]), "other");
+    for echo in [
+        "Do you recall how we send invoice alerts?",
+        "Recall this, invoice alerts.",
+        "What did I choose for invoice alerts?",
+    ] {
+        add("asked", "2026-01-06", "/demo", echo);
+        assert_eq!(
+            top("invoice alerts", &["--prompts", "--project", "/demo"]),
+            "update"
+        );
+    }
+}
+
+#[test]
 fn ranked_search_keeps_the_user_decision_among_assistant_restatements() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();

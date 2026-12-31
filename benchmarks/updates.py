@@ -77,6 +77,33 @@ def main():
         print("snapshots", exact["matched"], "consolidated", ranked["matched"], "stale", 0)
         assert all(hit for values in scores.values() for hit, _ in values)
 
+        # Repeat with every change in a separate thread. Look up the
+        # original choice as well, so sorting by date alone cannot pass.
+        separate = root.parent / "dispatch"
+        separate.mkdir()
+        scores = {"latest": [], "original": [], "value": []}
+        for step, template in enumerate(CHANGES):
+            for i, topic in enumerate(TOPICS):
+                value = f"channel{i:02}{step}"
+                with (separate / f"{topic}-{step}.jsonl").open("w") as f:
+                    print(json.dumps({"type": "user", "cwd": "/dispatch",
+                                      "timestamp": f"2026-01-0{step + 1}T00:00:00Z",
+                                      "message": {"content": template.format(topic=topic, value=value)}}), file=f)
+            for i, topic in enumerate(TOPICS):
+                for test, query, expected in (
+                    ("latest", f"{topic} delivery method", step),
+                    ("original", f"original {topic} delivery method", 0),
+                    ("value", f"{topic} delivery channel{i:02}0", 0),
+                ):
+                    report = search(query, "--ranked", "--project", "/dispatch", "--prompts")
+                    assert report["scanned"] == (step + 1) * len(TOPICS)
+                    ids = [r["id"] for r in report["results"]]
+                    scores[test].append(ids[:1] == [f"{topic}-{expected}"])
+        print("cross-thread n first")
+        for test, values in scores.items():
+            print(test, len(values), sum(values))
+        assert all(all(values) for values in scores.values())
+
 
 if __name__ == "__main__":
     main()

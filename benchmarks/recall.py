@@ -59,8 +59,15 @@ def run(row, modes):
             ids = row["haystack_session_ids"]
             assert gold and gold <= set(ids)
             top = [ids[i] for i in hits[:5]]
+            # Chronology is scored after retrieval. A gold update pair can
+            # contain the superseded answer as well as the current one.
+            latest = None
+            if row["question_type"] == "knowledge-update":
+                dates = dict(zip(ids, row["haystack_dates"], strict=True))
+                newest = max(dates[s] for s in gold)
+                latest = int(bool(top) and top[0] in gold and dates[top[0]] == newest)
             yield name, (int(bool(top) and top[0] in gold), int(bool(gold.intersection(top))),
-                         int(gold.issubset(top)), elapsed * 1000)
+                         int(gold.issubset(top)), elapsed * 1000, latest)
 
 
 def main():
@@ -81,11 +88,12 @@ def main():
         for mode, stats in run(row, modes):
             for group in (row["question_type"], "overall"):
                 results[group, mode].append(stats)
-    print("group mode n any@1 any@5 all@5 median_ms")
+    print("group mode n any@1 any@5 all@5 median_ms newest_gold@1")
     for (group, mode), rows in sorted(results.items()):
-        a, b, c, ms = zip(*rows)
+        a, b, c, ms, latest = zip(*rows)
         print(group, mode, len(rows), *(round(statistics.mean(x), 4) for x in (a, b, c)),
-              round(statistics.median(ms), 2))
+              round(statistics.median(ms), 2),
+              sum(latest) if group == "knowledge-update" else "-")
 
 
 if __name__ == "__main__":
