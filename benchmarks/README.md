@@ -41,6 +41,11 @@ It preserves a map back to the original message indices.
 | Funes Memory | 85/240 | 124/240 | 134/240 | 0.424 |
 | ShareGPT English | 96/100 | 98/100 | 98/100 | 0.970 |
 
+For long coding sessions, try `--ranked --limit 8 --hits 6`.
+With six excerpts per session, Funes Memory coverage rose from 134 to 175 of 240 questions.
+Median JSON size increased from 12,629 to 20,546 characters.
+The extra excerpts help when the right session ranks highly but the first three passages miss the evidence.
+
 The literal baseline found zero labeled messages on both sets using the full question.
 The main gap is finding the user's decision in a long coding session.
 A short answer may share no words with the query. Ranked retrieval still needs lexical evidence.

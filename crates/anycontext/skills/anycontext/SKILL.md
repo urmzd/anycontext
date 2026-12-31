@@ -160,12 +160,13 @@ Gemini CLI. Filter before you read.
 For a topic or a question, start with `--ranked`. The results can match only some query words.
 Read the excerpts and verify the source before inferring a preference or decision.
 For the user's wording, add `--role user`. For answers, leave the role open.
+For decisions buried in long threads, use `--limit 8 --hits 6` and inspect the matched turns.
 If `truncated` is true, narrow the dates or raise `--scan` above its default of 500.
 Use literal search for an exact phrase or an older revision of an archived session.
 
 ```sh
 # When you remember the topic but not the words
-anycontext session search "why did we change the rollout policy" --ranked --format json
+anycontext session search "why did we change the rollout policy" --ranked --limit 8 --hits 6 --format json
 
 # What did I ask about rate limiting, in my own words only?
 anycontext session search "rate limit" --role user
