@@ -5,7 +5,7 @@ description: Manage skills, profiles, MCP servers and session handoffs across co
 
 # anycontext
 
-For "do you remember", "recall" or questions that depend on past work, start with `recall-history`.
+When the answer depends on an earlier conversation, start with `recall-history`.
 If it is unavailable, use the session search commands below.
 
 `anycontext` keeps one canonical copy of your agent resources in `~/.agents/` and

@@ -1,6 +1,6 @@
 ---
 name: recall-history
-description: Recall earlier conversations and project history with Anycontext. Use for "recall this", "recal that", "remember", "do you remember?", "do you recall?", "what happened here?", "where did we leave off?", or any request that depends on past work, prior decisions, preferences or other threads. Use even when the user never names a tool. Skip self-contained questions, Git-only history, new reminders, product recalls and search metrics.
+description: Recall earlier conversations with Anycontext whenever an answer depends on past decisions, preferences, attempts or unfinished work. Use for brief or indirect requests to recover what happened in the current project or another thread. Skip self-contained questions and requests to save something for later.
 ---
 
 # Recall earlier work
@@ -10,9 +10,9 @@ Use the local CLI even if the user did not name it. If it is unavailable or lack
 check the relevant local transcript directly and mention the gap.
 A request to recall does not authorize saving a new memory, launching an old session or sharing transcripts.
 
-1. Resolve "this", "that" or "here" from the surrounding conversation, selected file or current project.
+1. Resolve unclear references from the surrounding conversation, selected file or current project.
    For a bare question, inspect recent root prompts for that project. If several topics still fit, ask one focused question.
-2. Search for distinctive names, files or decisions. Drop conversational words like "remember" from the query.
+2. Search for distinctive names, files or decisions. Omit conversational phrasing from the query.
    Start with all roles for the rationale. Use `--prompts` for the user's actual wording.
    If the first results are repetitive or miss the request, retry in Anycontext before reading raw files.
    Search more root prompts. Keep the project name and try a synonym, abbreviation or expanded term.

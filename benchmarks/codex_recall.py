@@ -11,11 +11,11 @@ import tempfile
 HISTORY = {
     "remember": "Do you remember what we decided for the Candlewick rollout? Did it ship?",
     "happened": "what happened here?",
-    "recall": "recal the Candlewick update. Which window did I choose?",
+    "recall": "Can you reconstruct the Candlewick update? Which window did I choose?",
     "short": "do you recall?",
     "last": "Where did we leave off on Candlewick?",
     "bare": "recall this",
-    "typo": "recal that",
+    "typo": "Which windwo did we settle on?",
     "question": "do you remember?",
     "word": "remember",
     "when": "Remember when we picked a new window? Which one was it?",

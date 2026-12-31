@@ -3879,9 +3879,18 @@ fn ranked_cross_thread_updates_respect_topic_dates_and_limits() {
         top("invoice alerts", &["--prompts"])
     };
     assert_eq!(second("Correction: send invoice alerts by chat."), "update");
+    assert_eq!(second("Use chat for invoice alerts instead."), "update");
     assert_eq!(
         second("I changed my mind. Invoice alerts should use chat."),
         "update"
+    );
+    assert_eq!(
+        second("Para el próximo envío: invoice alerts van al chat."),
+        "update"
+    );
+    assert_eq!(
+        second("Pricing is final. What about invoice alerts?"),
+        "original"
     );
     assert_eq!(
         second("Maybe test invoice alerts by SMS someday."),
@@ -3907,6 +3916,11 @@ fn ranked_cross_thread_updates_respect_topic_dates_and_limits() {
     for echo in [
         "Do you recall how we send invoice alerts?",
         "Recall this, invoice alerts.",
+        "Earlier topic: invoice alerts.",
+        "Invoice alerts",
+        "Remember the invoice alerts",
+        "Do you remember our invoice alerts",
+        "Sujet précédent：invoice alerts",
         "What did I choose for invoice alerts?",
     ] {
         add("asked", "2026-01-06", "/demo", echo);
@@ -3915,6 +3929,17 @@ fn ranked_cross_thread_updates_respect_topic_dates_and_limits() {
             "update"
         );
     }
+    // The same opening word can be a noun in a new instruction.
+    add(
+        "asked",
+        "2026-01-06",
+        "/demo",
+        "Recall notices for invoice alerts now go to legal.",
+    );
+    assert_eq!(
+        top("invoice alerts", &["--prompts", "--project", "/demo"]),
+        "asked"
+    );
 }
 
 #[test]

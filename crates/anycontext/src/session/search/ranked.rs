@@ -55,36 +55,43 @@ const TYPO_WEIGHT: f64 = 0.4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
-    Question,
-    Revision,
+    Reference,
+    Focused,
     Other,
 }
 
-// A question alone does not change a choice. Keep statements followed by a
-// question eligible. These hints only break ties between relevant sources.
-fn prompt_kind(text: &str) -> PromptKind {
-    let s = text.trim();
-    if s.starts_with("recall ")
-        || s.starts_with("recal ")
-        || s.starts_with("do you remember")
-        || s.starts_with("do you recall")
-        || s.strip_suffix(['?', '？'])
-            .is_some_and(|body| !body.contains(['.', '!', '。', '！']))
-    {
-        PromptKind::Question
-    } else if s.starts_with("correction")
-        || s.contains("changed my mind")
-        || s.contains("from now on")
-        || s.contains("no longer")
-        || words(s).any(|w| w == "instead")
-    {
-        PromptKind::Revision
-    } else {
-        PromptKind::Other
-    }
-}
-
 impl Ranker {
+    // Tie-break on the information a prompt adds to the topic. Keep a
+    // statement followed by a question eligible when it mentions the topic.
+    fn prompt_kind(&self, text: &str, proximity: f64, edge: bool) -> PromptKind {
+        let s = text.trim().trim_end_matches(['.', '!', '。', '！']);
+        let (intro, clause) = s
+            .rsplit_once(['.', '!', '。', '！', ':', '：', '\n'])
+            .unwrap_or(("", s));
+        let matches = |w: &str| self.terms.contains_key(stem(w));
+        if !words(intro).any(matches) {
+            if clause.ends_with(['?', '？']) {
+                return PromptKind::Reference;
+            }
+            // A bare topic with at most one introductory word is weak
+            // evidence. A value after the topic can be just one word.
+            let mut content = words(clause).filter(|w| !filler(w)).peekable();
+            if content.peek().is_some_and(|w| !matches(w)) {
+                content.next();
+            }
+            if content.all(matches) {
+                return PromptKind::Reference;
+            }
+        }
+        // A follow-up can compete with an opening request if its terms
+        // form a tight group in a distinct clause or at a message boundary.
+        if proximity >= 0.5 && (!intro.is_empty() || edge) {
+            PromptKind::Focused
+        } else {
+            PromptKind::Other
+        }
+    }
+
     pub(super) fn build(q: &SearchQuery) -> Result<Option<Self>> {
         if !q.ranked {
             return Ok(None);
@@ -266,7 +273,11 @@ impl Ranker {
                             && kind == "text"
                             && length <= MAX_PROMPT_WORDS
                         {
-                            prompt_kind(body)
+                            self.prompt_kind(
+                                body,
+                                proximity,
+                                start <= 1 || length - (start + span) <= 1,
+                            )
                         } else {
                             PromptKind::Other
                         },
@@ -404,7 +415,7 @@ struct Candidate {
 
 struct DatedPrompt {
     primary: bool,
-    question: bool,
+    reference: bool,
     at: DateTime<Utc>,
     mask: u64,
 }
@@ -444,7 +455,7 @@ fn prefer_dated_prompt(scored: &mut [Candidate], idf: &[f64], recent: bool) {
         }
         // An incidental follow-up should not supersede the original task.
         // Opening requests can express an update with fewer repeated words.
-        if other.at == anchor.at || other.question || (anchor.primary && !other.primary) {
+        if other.at == anchor.at || other.reference || (anchor.primary && !other.primary) {
             continue;
         }
         let minimum = if anchor.primary && other.primary {
@@ -462,11 +473,11 @@ fn prefer_dated_prompt(scored: &mut [Candidate], idf: &[f64], recent: bool) {
         if (!recent && !same_terms) || shared * 3 < anchor.mask.count_ones() * 2 {
             continue;
         }
-        if !(anchor.question && same_terms) && !comparable(anchor.mask, other.mask, idf, 2. / 3.) {
+        if !(anchor.reference && same_terms) && !comparable(anchor.mask, other.mask, idf, 2. / 3.) {
             continue;
         }
         let better_date = if recent { other.at > at } else { other.at < at };
-        if better_date || (best == 0 && anchor.question) {
+        if better_date || (best == 0 && anchor.reference) {
             best = i;
             at = other.at;
         }
@@ -600,8 +611,8 @@ impl Evidence {
             return None;
         }
         Some(DatedPrompt {
-            primary: h.opening || h.prompt_kind == PromptKind::Revision,
-            question: h.prompt_kind == PromptKind::Question,
+            primary: h.opening || h.prompt_kind == PromptKind::Focused,
+            reference: h.prompt_kind == PromptKind::Reference,
             at: h.message.timestamp?,
             mask: h.mask,
         })
@@ -624,7 +635,7 @@ impl Evidence {
             .filter(|(_, h)| {
                 h.direct_prompt()
                     && h.length <= MAX_PROMPT_WORDS
-                    && h.prompt_kind != PromptKind::Question
+                    && h.prompt_kind != PromptKind::Reference
                     && comparable(first.mask, h.mask, idf, 0.85)
             })
             .max_by_key(|(_, h)| {

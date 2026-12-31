@@ -12,7 +12,7 @@ Controls include a product recall, a retrieval metric, a reminder and a question
 
 | Claude Sonnet 5.6, one turn per prompt | Used Anycontext for history | Used Anycontext on controls |
 | --- | ---: | ---: |
-| Installed 0.22.0 skills | 5/14 | 0/8 |
+| Installed 0.22.0 skills | 7/14 | 0/8 |
 | With recall-history | 14/14 | 0/8 |
 
 The runner counts a real `Skill` call to `recall-history` or `anycontext`.
@@ -51,11 +51,11 @@ Codex read the transcript directly. It recovered the choice but never invoked An
 
 ### Host instructions
 
-We also tested this rule in the host's global instructions.
-The ten history cases passed and both controls skipped the skill and search.
-All twelve passed again with the proposal and correction in separate threads.
-With twelve competing summaries, both `--case remember` and `--case recall` still recovered the correction.
-Codex found the right thread on its first search in those two trials.
+We tested the rule below in the host's global instructions. It describes when a task needs earlier evidence.
+Example prompts stay in the evaluation fixtures. Neither the host nor the skill checks a list of phrases.
+With the proposal and correction in separate threads, all ten history cases passed.
+Both controls skipped the skill and search.
+With twelve competing summaries, both `--case remember` and `--case recall` recovered the correction.
 The fixed query `Candlewick rollout window port` returned only summaries in its first eight results.
 The same query with `--prompts` ranked the correction first.
 The CLI installs the skills. It does not modify host instructions to enforce this rule.
@@ -63,15 +63,11 @@ The CLI installs the skills. It does not modify host instructions to enforce thi
 ```md
 ## Recall earlier work
 
-Do not load a history skill or search sessions when the supplied material answers the question.
-This includes “what happened here?” about a pasted log, error or diff.
-Skip Git-only history, recall metrics, product recalls and new reminders.
-
-Load the `recall-history` skill when an answer depends on prior conversations, decisions, preferences or attempts.
-Treat “recall this”, “recal that”, “remember”, “do you remember?”, “do you recall?” and bare “what happened here?” as history requests.
-Run `anycontext session search` first, even when the user never names a tool.
-Resolve “here” from the current project. Check the original turn and later corrections.
-Respect source limits. If the skill or CLI is unavailable, check the permitted history directly and report the gap.
+If the supplied material answers the question, use it without opening history.
+When the answer depends on earlier conversations, load `recall-history` and run `anycontext session search` first.
+This includes brief or indirect requests to recover past decisions, preferences, attempts or unfinished work.
+Use the current project to resolve unclear references. Check the original messages and later corrections.
+Respect the user's limits on sources. If the skill or CLI is unavailable, check permitted history and report the gap.
 ```
 
 ### Alternate wording
@@ -108,7 +104,10 @@ The first round has one choice per topic. The next three rounds each have at lea
 
 Only close matches among the five highest-ranked sessions can move to first place.
 The comparison uses dated user messages in the same project and working directory.
-It ignores child sessions, questions as updates and prompts longer than 256 words.
+It excludes child sessions and prompts longer than 256 words from this comparison.
+It uses the words around a matching topic to distinguish a short reference from a new statement.
+Questions and bare references can still appear in the results. Their dates alone do not supersede a choice.
+Short commands can be ambiguous. Check the actual message before relying on its position.
 The original lexical score can still put any of these results first.
 
 ## Memory use with screenshots
@@ -149,7 +148,7 @@ The literal baseline searches for the entire question. BM25 uses session-level t
 
 Each of the 72 knowledge-update questions has two evidence sessions.
 The `newest_gold@1` column counts how often the more recent source ranked first.
-The reference BM25 scored 41/72. Ranked search improved from 40/72 at 726b027 to 54/72.
+The reference BM25 scored 41/72. Ranked search improved from 40/72 at 726b027 to 55/72.
 The most recent source is a measure of retrieval order. It does not always answer the question alone.
 
 ## Hugging Face recall-eval
