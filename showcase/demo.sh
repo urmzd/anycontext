@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch the anycontext TUI against a sanitized demo HOME for showcase capture.
 #
-# teasr runs this as the terminal scene command (see ../teasr.toml). Captures
+# anyshot runs this as the terminal scene command (see ../anyshot.toml). Captures
 # must never show real user data, so everything the TUI renders is seeded
 # below from scratch on every run: fake skills, agents, MCP servers, sessions,
 # memories, and projects, wired together by running the real anycontext
