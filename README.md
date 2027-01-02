@@ -20,22 +20,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/urmzd/anycontext" alt="License"></a>
 </p>
 
-## Showcase
-
-<table align="center">
-  <tr>
-    <td align="center">
-      <img src="showcase/tui-demo.gif" alt="anycontext TUI demo" width="400" />
-      <br />
-      <sub><b>Interactive TUI: every tab, including MCP server management</b></sub>
-    </td>
-    <td align="center">
-      <img src="showcase/tui.png" alt="anycontext TUI skills tab with per-tool link state" width="400" />
-      <br />
-      <sub><b>One skill, linked into every tool you choose</b></sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="showcase/tui.gif" alt="The anycontext TUI: each skill with a dot for every tool it is linked to, then the agents, MCP servers, sessions, fleets and memories tabs" width="100%">
+</p>
+<p align="center"><em>Each dot is a tool that has the skill. Recorded with anycontext 0.24.0 on sample data.</em></p>
 
 ## Contents
 

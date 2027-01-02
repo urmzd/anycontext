@@ -1,0 +1,104 @@
+# README demo. Record it again with `just record` after the TUI changes.
+#
+# The scene runs ./showcase/demo.sh, which seeds a sample HOME (made-up skills,
+# agents, MCP servers, sessions, memories and projects) and starts the TUI in
+# it. Never record a real HOME: it holds private sessions and project names.
+[output]
+dir = "./showcase"
+formats = [{ output_type = "gif" }, { output_type = "png" }]
+
+[font]
+family = "MonaspiceNe Nerd Font"
+size = 16
+
+# One lap of the tabs. It starts and ends on Skills, the tab that shows which
+# tool has which skill. Tab order: Tab::next in crates/anycontext/src/tui/app.rs
+[[scenes]]
+type = "terminal"
+name = "tui"
+command = "./showcase/demo.sh"
+theme = "dracula"
+cols = 120
+rows = 20
+frame_duration = 60
+
+# Setup: seed the sample HOME, open the TUI, move to Skills
+[[scenes.interactions]]
+type = "wait"
+duration = 5000
+hidden = true
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+hidden = true
+[[scenes.interactions]]
+type = "wait"
+duration = 400
+hidden = true
+[[scenes.interactions]]
+type = "wait"
+duration = 1800
+
+# Agents
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1300
+
+# MCP
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1500
+
+# Configs
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1300
+
+# Sessions
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1800
+
+# Fleets
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1300
+
+# Memories
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1800
+
+# Tools
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 1500
+
+# Skills
+[[scenes.interactions]]
+type = "key"
+key = "tab"
+[[scenes.interactions]]
+type = "wait"
+duration = 4000
